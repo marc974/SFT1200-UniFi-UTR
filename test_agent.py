@@ -1585,6 +1585,7 @@ class TestInstallScriptStatic(unittest.TestCase):
             remove_radio0=False,
             remove_radio1=False,
             truncate_radio0=False,
+            truncate_radio1=False,
             corrupt_radio0_1char=False,
             non_scalar_list=False,
             keep_managed_isolate=False,
@@ -1603,17 +1604,17 @@ class TestInstallScriptStatic(unittest.TestCase):
                     os.chmod(p, 0o755)
 
                 uci_db = td_p / "uci_db.txt"
-                # Pre-install stock UCI state
+                # Pre-install stock UCI state (uses 'sae' to distinguish from post-install 'psk2')
                 self._write_lf(
                     uci_db,
                     "\n".join([
                         "network.vlan_lan.ports=1 2 5t",
                         "wireless.default_radio0=wifi-iface",
                         "wireless.default_radio0.ssid=Opal's 2G",
-                        "wireless.default_radio0.encryption=psk2",
+                        "wireless.default_radio0.encryption=sae",
                         "wireless.default_radio1=wifi-iface",
                         "wireless.default_radio1.ssid=Opal-5G",
-                        "wireless.default_radio1.encryption=psk2",
+                        "wireless.default_radio1.encryption=sae",
                     ]) + "\n",
                 )
 
@@ -1715,10 +1716,16 @@ class TestInstallScriptStatic(unittest.TestCase):
                 vp_path = snap_dir / "vlan_lan_ports"
 
                 if truncate_radio0:
-                    # Exact GPT-6.3-Astra repro: truncated right after ssid, losing encryption='psk2'
+                    # Truncated right after ssid, losing encryption='sae'
                     self._write_lf(
                         r0_path,
                         "wireless.default_radio0=wifi-iface\nwireless.default_radio0.ssid='Opal'\\''s 2G'\n",
+                    )
+                if truncate_radio1:
+                    # Exact v2.0.4 GPT-6.3-Astra repro: radio1 truncated after ssid; radio0 MUST NOT flip to 'sae'
+                    self._write_lf(
+                        r1_path,
+                        "wireless.default_radio1=wifi-iface\nwireless.default_radio1.ssid='Opal-5G'\n",
                     )
                 if corrupt_radio0_1char:
                     r0_txt = r0_path.read_text(encoding="utf8")
@@ -1788,21 +1795,25 @@ class TestInstallScriptStatic(unittest.TestCase):
         self.assertNotIn("UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED", out)
         self.assertFalse(snap_exists)
         self.assertFalse(state_exists)
+        self.assertIn("network.vlan_lan.ports=1 2 5t\n", db_final)
         self.assertIn("wireless.default_radio0.ssid=Opal's 2G\n", db_final)
-        self.assertIn("wireless.default_radio0.encryption=psk2\n", db_final)
+        self.assertIn("wireless.default_radio0.encryption=sae\n", db_final)
+        self.assertIn("wireless.default_radio1.ssid=Opal-5G\n", db_final)
+        self.assertIn("wireless.default_radio1.encryption=sae\n", db_final)
         self.assertNotIn("wireless.default_radio0.isolate=", db_final)
 
         # 2. Partial uninstall cases (exit 34 + UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED, NO UNINSTALLED_OK).
-        #    Cases where radio0 pre-validation fails MUST preserve existing wireless.default_radio0.encryption=psk2!
+        #    When global Phase 1 pre-validation fails, NEITHER radio0 NOR radio1 NOR vlan_lan.ports may be mutated!
         partial_cases = (
             ("truncated_radio0_after_ssid", {"truncate_radio0": True}, True),
+            ("truncated_radio1_after_ssid", {"truncate_radio1": True}, True),
             ("corrupted_radio0_1char", {"corrupt_radio0_1char": True}, True),
             ("truncated_manifest_no_sentinel", {"truncate_manifest": True}, True),
             ("missing_radio0_digest", {"drop_radio0_digest": True}, True),
-            ("corrupted_vlan_lan_ports", {"corrupt_vlan_ports": True}, False),
+            ("corrupted_vlan_lan_ports", {"corrupt_vlan_ports": True}, True),
             ("missing_radio0_snapshot", {"remove_radio0": True}, True),
             ("all_snapshots_missing", {"remove_manifest": True, "remove_vlan_ports": True, "remove_radio0": True, "remove_radio1": True}, True),
-            ("missing_vlan_lan_ports", {"remove_vlan_ports": True}, False),
+            ("missing_vlan_lan_ports", {"remove_vlan_ports": True}, True),
             ("missing_manifest", {"remove_manifest": True}, True),
             ("non_scalar_uci_list", {"non_scalar_list": True}, True),
             ("lingering_managed_option", {"keep_managed_isolate": True}, False),
@@ -1810,7 +1821,7 @@ class TestInstallScriptStatic(unittest.TestCase):
             ("uci_leftover", {"keep_leftover": True}, False),
             ("snapshot_mismatch", {"mismatch_ports": True}, False),
         )
-        for label, kw, must_keep_radio0_enc in partial_cases:
+        for label, kw, must_be_untouched in partial_cases:
             with self.subTest(partial_case=label):
                 rc, out, err, snap_exists, state_exists, db_final = run_sim(**kw)
                 self.assertEqual(rc, 34, out + err)
@@ -1820,8 +1831,12 @@ class TestInstallScriptStatic(unittest.TestCase):
                 self.assertNotIn("PREINSTALL_SNAPSHOT_REMOVED", out)
                 self.assertTrue(snap_exists)
                 self.assertFalse(state_exists)
-                if must_keep_radio0_enc:
+                if must_be_untouched:
+                    self.assertIn("network.vlan_lan.ports=1 5t\n", db_final)
                     self.assertIn("wireless.default_radio0.encryption=psk2\n", db_final)
+                    self.assertIn("wireless.default_radio1.encryption=psk2\n", db_final)
+                    self.assertNotIn("wireless.default_radio0.encryption=sae\n", db_final)
+                    self.assertNotIn("wireless.default_radio1.encryption=sae\n", db_final)
 
         # 3. Hard failure (check_router after fails) -> exit 31, UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED.
         rc, out, err, snap_exists, _, _ = run_sim(fail_after_router=True)

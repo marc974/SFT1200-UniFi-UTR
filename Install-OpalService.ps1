@@ -424,60 +424,81 @@ snapshot_file_intact() {
     _got=$(snapshot_digest "$_file") || return 1
     [ "$_got" = "$_exp" ]
 }
+# Phase 1: global read-only pre-validation of the entire preinstall-uci
+# snapshot (manifest_complete=1, vlan_lan_ports, default_radio0, default_radio1)
+# before ANY mutation of network.vlan_lan.ports or wireless.default_radio[01].
+_snapshot_valid=1
 if [ "$(manifest_state manifest_complete)" != "1" ]; then
-    _restore_warn=1
+    _snapshot_valid=0
 fi
 _vlan_state=$(manifest_state vlan_lan_ports)
 EXPECTED_LAN_PORTS=''
-if [ "$_vlan_state" = "present" ] && snapshot_file_intact vlan_lan_ports /etc/opal-unifi/preinstall-uci/vlan_lan_ports; then
-    ORIG_LAN_PORTS=$(cat /etc/opal-unifi/preinstall-uci/vlan_lan_ports 2>/dev/null || true)
-    if [ -n "$ORIG_LAN_PORTS" ]; then
-        EXPECTED_LAN_PORTS="$ORIG_LAN_PORTS"
-        uci set "network.vlan_lan.ports=$ORIG_LAN_PORTS" || _restore_warn=1
-    else
-        _restore_warn=1
-    fi
-elif [ "$_vlan_state" = "absent" ] && [ "$(manifest_state manifest_complete)" = "1" ]; then
-    :
-else
-    _restore_warn=1
-    uci set network.vlan_lan.ports='1 2 5t' || true
-fi
-_radio0_valid=0
-_radio1_valid=0
-for sec in default_radio0 default_radio1; do
-    _sec_state=$(manifest_state "$sec")
-    _sec_file="/etc/opal-unifi/preinstall-uci/$sec.uci"
-    if [ "$_sec_state" = "present" ]; then
-        _pre_ok=1
-        _pre_opts=0
-        if ! snapshot_file_intact "$sec" "$_sec_file"; then
-            _pre_ok=0
-        else
-            while IFS= read -r line || [ -n "$line" ]; do
-                [ -z "$line" ] && continue
-                case "$line" in
-                    wireless."$sec".*=*)
-                        raw_v=${line#*=}
-                        if uci_decode_scalar "$raw_v" >/dev/null; then
-                            _pre_opts=$((_pre_opts + 1))
-                        else
-                            _pre_ok=0
-                        fi
-                        ;;
-                    wireless."$sec"=*)
-                        ;;
-                    *)
-                        _pre_ok=0
-                        ;;
-                esac
-            done < "$_sec_file"
-            if [ "$_pre_opts" -eq 0 ]; then
-                _pre_ok=0
+if [ "$_snapshot_valid" = "1" ]; then
+    if [ "$_vlan_state" = "present" ]; then
+        if snapshot_file_intact vlan_lan_ports /etc/opal-unifi/preinstall-uci/vlan_lan_ports; then
+            ORIG_LAN_PORTS=$(cat /etc/opal-unifi/preinstall-uci/vlan_lan_ports 2>/dev/null || true)
+            if [ -n "$ORIG_LAN_PORTS" ]; then
+                EXPECTED_LAN_PORTS="$ORIG_LAN_PORTS"
+            else
+                _snapshot_valid=0
             fi
+        else
+            _snapshot_valid=0
         fi
-        if [ "$_pre_ok" = "1" ]; then
-            if [ "$sec" = "default_radio0" ]; then _radio0_valid=1; else _radio1_valid=1; fi
+    elif [ "$_vlan_state" = "absent" ]; then
+        :
+    else
+        _snapshot_valid=0
+    fi
+fi
+if [ "$_snapshot_valid" = "1" ]; then
+    for sec in default_radio0 default_radio1; do
+        _sec_state=$(manifest_state "$sec")
+        _sec_file="/etc/opal-unifi/preinstall-uci/$sec.uci"
+        if [ "$_sec_state" = "present" ]; then
+            _pre_opts=0
+            if ! snapshot_file_intact "$sec" "$_sec_file"; then
+                _snapshot_valid=0
+            else
+                while IFS= read -r line || [ -n "$line" ]; do
+                    [ -z "$line" ] && continue
+                    case "$line" in
+                        wireless."$sec".*=*)
+                            raw_v=${line#*=}
+                            if uci_decode_scalar "$raw_v" >/dev/null; then
+                                _pre_opts=$((_pre_opts + 1))
+                            else
+                                _snapshot_valid=0
+                            fi
+                            ;;
+                        wireless."$sec"=*)
+                            ;;
+                        *)
+                            _snapshot_valid=0
+                            ;;
+                    esac
+                done < "$_sec_file"
+                if [ "$_pre_opts" -eq 0 ]; then
+                    _snapshot_valid=0
+                fi
+            fi
+        elif [ "$_sec_state" = "absent" ]; then
+            :
+        else
+            _snapshot_valid=0
+        fi
+    done
+fi
+# Phase 2: all-or-nothing replay. If any target failed Phase 1, leave
+# network.vlan_lan.ports and both default radios untouched and flag _restore_warn=1.
+if [ "$_snapshot_valid" = "1" ]; then
+    if [ "$_vlan_state" = "present" ]; then
+        uci set "network.vlan_lan.ports=$EXPECTED_LAN_PORTS" || _restore_warn=1
+    fi
+    for sec in default_radio0 default_radio1; do
+        _sec_state=$(manifest_state "$sec")
+        _sec_file="/etc/opal-unifi/preinstall-uci/$sec.uci"
+        if [ "$_sec_state" = "present" ]; then
             for opt in ssid encryption key hidden isolate disabled; do
                 if uci -q get "wireless.$sec.$opt" >/dev/null 2>&1; then
                     uci -q delete "wireless.$sec.$opt" || _restore_warn=1
@@ -496,15 +517,11 @@ for sec in default_radio0 default_radio1; do
                         ;;
                 esac
             done < "$_sec_file"
-        else
-            _restore_warn=1
         fi
-    elif [ "$_sec_state" = "absent" ] && [ "$(manifest_state manifest_complete)" = "1" ]; then
-        :
-    else
-        _restore_warn=1
-    fi
-done
+    done
+else
+    _restore_warn=1
+fi
 # Delete every matching UCI section idempotently. Under set -eu a failing
 # "uci show" must set _restore_warn=1 so a read error never masquerades as
 # "zero leftovers".
@@ -550,28 +567,21 @@ check_uci_leftovers network 's/^network\.\(sw_unifi_v[0-9][0-9]*\|unifi_v[0-9][0
 check_uci_leftovers dhcp 's/^dhcp\.\(unifi_v[0-9][0-9]*\)=.*/\1/p'
 check_uci_leftovers firewall 's/^firewall\.\([a-z_]*unifi_v[0-9][0-9]*[a-z_]*\)=.*/\1/p'
 check_uci_leftovers wireless 's/^wireless\.\(unifi_v[0-9][0-9]*_r[01]\)=.*/\1/p; s/^wireless\.\(unifi_v[0-9][0-9]*_r[01]_[0-9][0-9]*\)=.*/\1/p'
-if [ "$_vlan_state" = "present" ]; then
-    if [ -n "$EXPECTED_LAN_PORTS" ]; then
+if [ "$_snapshot_valid" = "1" ]; then
+    if [ "$_vlan_state" = "present" ]; then
         _cur_ports=$(uci -q get network.vlan_lan.ports 2>/dev/null || true)
         if [ "$_cur_ports" != "$EXPECTED_LAN_PORTS" ]; then
             _restore_warn=1
         fi
-    else
-        _restore_warn=1
+    elif [ "$_vlan_state" = "absent" ]; then
+        if uci -q get network.vlan_lan.ports >/dev/null 2>&1; then
+            _restore_warn=1
+        fi
     fi
-elif [ "$_vlan_state" = "absent" ] && [ "$(manifest_state manifest_complete)" = "1" ]; then
-    if uci -q get network.vlan_lan.ports >/dev/null 2>&1; then
-        _restore_warn=1
-    fi
-else
-    _restore_warn=1
-fi
-for sec in default_radio0 default_radio1; do
-    _sec_state=$(manifest_state "$sec")
-    _sec_file="/etc/opal-unifi/preinstall-uci/$sec.uci"
-    if [ "$sec" = "default_radio0" ]; then _sec_valid=$_radio0_valid; else _sec_valid=$_radio1_valid; fi
-    if [ "$_sec_state" = "present" ]; then
-        if [ "$_sec_valid" = "1" ] && [ -s "$_sec_file" ]; then
+    for sec in default_radio0 default_radio1; do
+        _sec_state=$(manifest_state "$sec")
+        _sec_file="/etc/opal-unifi/preinstall-uci/$sec.uci"
+        if [ "$_sec_state" = "present" ]; then
             _verified=0
             while IFS= read -r line || [ -n "$line" ]; do
                 case "$line" in
@@ -600,17 +610,15 @@ for sec in default_radio0 default_radio1; do
                     fi
                 fi
             done
-        else
-            _restore_warn=1
+        elif [ "$_sec_state" = "absent" ]; then
+            if uci -q get "wireless.$sec" >/dev/null 2>&1; then
+                _restore_warn=1
+            fi
         fi
-    elif [ "$_sec_state" = "absent" ] && [ "$(manifest_state manifest_complete)" = "1" ]; then
-        if uci -q get "wireless.$sec" >/dev/null 2>&1; then
-            _restore_warn=1
-        fi
-    else
-        _restore_warn=1
-    fi
-done
+    done
+else
+    _restore_warn=1
+fi
 rm -rf /etc/init.d/opal-unifi /etc/hotplug.d/iface/99-opal-unifi /usr/lib/opal-unifi /etc/config/opal_unifi /tmp/opal-unifi-status.json /usr/lib/lua/luci/controller/opal_unifi.lua /usr/lib/lua/luci/model/cbi/opal_unifi.lua /usr/lib/lua/luci/view/opal_unifi /tmp/luci-indexcache /tmp/luci-modulecache/*
 sleep 1
 PID=$(pgrep -f '/usr/lib/opal-unifi/opal_run.lua' || true)
