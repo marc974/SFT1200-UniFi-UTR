@@ -1,0 +1,868 @@
+<%+header%>
+<style type="text/css">
+.ou-dashboard {
+	--ou-bg: #ffffff;
+	--ou-surface: #f8fafc;
+	--ou-border: #d8dee9;
+	--ou-text: #1f2937;
+	--ou-muted: #64748b;
+	--ou-ok-bg: #e7f6ec;
+	--ou-ok-fg: #146c2e;
+	--ou-info-bg: #e0f2fe;
+	--ou-info-fg: #075985;
+	--ou-warn-bg: #fef3c7;
+	--ou-warn-fg: #92400e;
+	--ou-err-bg: #fee2e2;
+	--ou-err-fg: #991b1b;
+	--ou-muted-bg: #e2e8f0;
+	--ou-muted-fg: #475569;
+	font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+	color: var(--ou-text);
+	box-sizing: border-box;
+	max-width: 100%;
+}
+.ou-dashboard *,
+.ou-dashboard *::before,
+.ou-dashboard *::after {
+	box-sizing: border-box;
+}
+.ou-dashboard fieldset,
+.ou-dashboard .cbi-section {
+	min-width: 0;
+	max-width: 100%;
+}
+.ou-mono {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+.ou-topbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px 16px;
+	margin: 0 0 14px 0;
+	padding: 10px 14px;
+	background: var(--ou-surface);
+	border: 1px solid var(--ou-border);
+	border-radius: 6px;
+}
+.ou-topbar-main {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px 12px;
+	min-width: 0;
+}
+.ou-topbar-meta {
+	font-size: 12px;
+	color: var(--ou-muted);
+}
+.ou-badge {
+	display: inline-block;
+	padding: 3px 9px;
+	border-radius: 999px;
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 1.4;
+	white-space: nowrap;
+}
+.ou-badge-ok { background: var(--ou-ok-bg); color: var(--ou-ok-fg); }
+.ou-badge-info { background: var(--ou-info-bg); color: var(--ou-info-fg); }
+.ou-badge-warn { background: var(--ou-warn-bg); color: var(--ou-warn-fg); }
+.ou-badge-err { background: var(--ou-err-bg); color: var(--ou-err-fg); }
+.ou-badge-muted { background: var(--ou-muted-bg); color: var(--ou-muted-fg); }
+.ou-cards {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 12px;
+	margin: 0 0 16px 0;
+}
+.ou-card {
+	background: var(--ou-bg);
+	border: 1px solid var(--ou-border);
+	border-radius: 6px;
+	padding: 12px 14px;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+.ou-card-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+.ou-card-label {
+	font-size: 11px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: var(--ou-muted);
+}
+.ou-card-value {
+	font-size: 16px;
+	font-weight: 700;
+	line-height: 1.3;
+	word-break: break-word;
+	overflow-wrap: anywhere;
+}
+.ou-card-meta {
+	font-size: 12px;
+	color: var(--ou-muted);
+	line-height: 1.4;
+	word-break: break-word;
+	overflow-wrap: anywhere;
+}
+.ou-diag-summary {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px 10px;
+	padding: 8px 10px;
+	margin: 0 0 12px 0;
+	background: var(--ou-surface);
+	border: 1px solid var(--ou-border);
+	border-radius: 5px;
+	font-size: 13px;
+	line-height: 1.4;
+}
+.ou-diag-grid {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 10px;
+	margin: 0;
+}
+.ou-diag-item {
+	background: var(--ou-bg);
+	border: 1px solid var(--ou-border);
+	border-radius: 5px;
+	padding: 10px 12px;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+}
+.ou-diag-item-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+.ou-diag-term {
+	margin: 0;
+	font-size: 11px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: var(--ou-muted);
+}
+.ou-diag-val {
+	margin: 0;
+	font-size: 14px;
+	font-weight: 700;
+	line-height: 1.35;
+	word-break: break-word;
+	overflow-wrap: anywhere;
+}
+.ou-missing {
+	color: var(--ou-muted);
+	font-style: italic;
+}
+.ou-table-wrap {
+	width: 100%;
+	overflow-x: auto;
+}
+.ou-detail-table {
+	width: 100%;
+	border-collapse: collapse;
+}
+.ou-detail-table th,
+.ou-detail-table td {
+	padding: 8px 10px;
+	text-align: left;
+	vertical-align: top;
+	border-bottom: 1px solid var(--ou-border);
+	word-break: break-word;
+	overflow-wrap: anywhere;
+}
+.ou-detail-table th {
+	width: 30%;
+	font-weight: 600;
+	white-space: nowrap;
+}
+.ou-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin-top: 12px;
+}
+.ou-actions .cbi-button[disabled] {
+	opacity: 0.6;
+	cursor: wait;
+}
+.ou-logs {
+	max-height: 300px;
+	overflow: auto;
+	background: #111827;
+	color: #e5e7eb;
+	padding: 10px 12px;
+	border-radius: 4px;
+	font-size: 12px;
+	line-height: 1.45;
+	white-space: pre-wrap;
+	word-break: break-word;
+	overflow-wrap: anywhere;
+	margin: 0;
+}
+@media (max-width: 960px) {
+	.ou-cards {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+	.ou-diag-grid {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+@media (max-width: 600px) {
+	.ou-cards {
+		grid-template-columns: 1fr;
+	}
+	.ou-diag-grid {
+		grid-template-columns: 1fr;
+	}
+	.ou-topbar {
+		padding: 10px;
+	}
+	.ou-detail-table,
+	.ou-detail-table tbody,
+	.ou-detail-table tr,
+	.ou-detail-table th,
+	.ou-detail-table td {
+		display: block;
+		width: 100%;
+	}
+	.ou-detail-table tr {
+		padding: 8px 0;
+		border-bottom: 1px solid var(--ou-border);
+	}
+	.ou-detail-table th,
+	.ou-detail-table td {
+		border-bottom: none;
+		padding: 2px 4px;
+		white-space: normal;
+	}
+	.ou-detail-table th {
+		font-size: 12px;
+		color: var(--ou-muted);
+	}
+	.ou-actions .cbi-button {
+		flex: 1 1 auto;
+		min-height: 36px;
+		padding: 6px 14px;
+		text-align: center;
+	}
+}
+</style>
+
+<h2 name="content"><%:UniFi UTR Agent — Overview%></h2>
+
+<div class="cbi-map-descr">
+	<%:Continuous UniFi inform agent (AES-128-GCM) with strict protection of GL.iNet router settings and automatic WireGuard travel failover.%>
+</div>
+
+<div class="ou-dashboard" id="ou-dashboard">
+	<div class="ou-topbar" role="status" aria-live="polite">
+		<div class="ou-topbar-main">
+			<span class="ou-badge ou-badge-muted" id="ou-overall-badge"><%:Loading...%></span>
+			<span id="ou-overall-summary" class="ou-missing"><%:Waiting for redacted status payload...%></span>
+		</div>
+		<div class="ou-topbar-meta">
+			<%:Last status update:%> <span id="ou-updated" class="ou-mono ou-missing"><%:Not available%></span>
+		</div>
+	</div>
+
+	<div class="ou-cards" role="region" aria-label="<%:Overview Summary%>">
+		<div class="ou-card">
+			<div class="ou-card-head">
+				<span class="ou-card-label"><%:Service%></span>
+				<span class="ou-badge ou-badge-muted" id="ou-badge-service"><%:Unknown%></span>
+			</div>
+			<div class="ou-card-value ou-missing" id="ou-card-service-val"><%:Not available%></div>
+			<div class="ou-card-meta" id="ou-card-service-meta"><%:State file: Not available%></div>
+		</div>
+
+		<div class="ou-card">
+			<div class="ou-card-head">
+				<span class="ou-card-label"><%:Adoption & Crypto%></span>
+				<span class="ou-badge ou-badge-muted" id="ou-badge-adopt"><%:Unknown%></span>
+			</div>
+			<div class="ou-card-value ou-missing" id="ou-card-adopt-val"><%:Not available%></div>
+			<div class="ou-card-meta" id="ou-card-adopt-meta"><%:Profile: Not available%></div>
+		</div>
+
+		<div class="ou-card">
+			<div class="ou-card-head">
+				<span class="ou-card-label"><%:Route & WireGuard%></span>
+				<span class="ou-badge ou-badge-muted" id="ou-badge-route"><%:Unknown%></span>
+			</div>
+			<div class="ou-card-value ou-missing" id="ou-card-route-val"><%:Not available%></div>
+			<div class="ou-card-meta" id="ou-card-route-meta"><%:WireGuard: Not available%></div>
+		</div>
+
+		<div class="ou-card">
+			<div class="ou-card-head">
+				<span class="ou-card-label"><%:Telemetry & Guardrails%></span>
+				<span class="ou-badge ou-badge-muted" id="ou-badge-telemetry"><%:Unknown%></span>
+			</div>
+			<div class="ou-card-value ou-missing" id="ou-card-telemetry-val"><%:Not available%></div>
+			<div class="ou-card-meta" id="ou-card-telemetry-meta"><%:Blocked pushes: Not available%></div>
+		</div>
+	</div>
+
+	<fieldset class="cbi-section" aria-labelledby="ou-travel-legend">
+		<legend id="ou-travel-legend"><%:Travel & WireGuard Diagnostics%></legend>
+		<div class="ou-diag-summary" role="status" aria-live="polite">
+			<span class="ou-badge ou-badge-muted" id="ou-tr-overall-badge"><%:Unknown%></span>
+			<span id="ou-tr-summary" class="ou-missing"><%:Waiting for travel diagnostic proof...%></span>
+		</div>
+		<dl class="ou-diag-grid" aria-label="<%:Travel Diagnostic Indicators%>">
+			<div class="ou-diag-item">
+				<div class="ou-diag-item-head">
+					<dt class="ou-diag-term"><%:Mode%></dt>
+					<span class="ou-badge ou-badge-muted" id="ou-tr-mode-badge"><%:Unknown%></span>
+				</div>
+				<dd class="ou-diag-val ou-missing" id="ou-tr-mode"><%:Unknown%></dd>
+			</div>
+
+			<div class="ou-diag-item">
+				<div class="ou-diag-item-head">
+					<dt class="ou-diag-term"><%:Uplink%></dt>
+					<span class="ou-badge ou-badge-muted" id="ou-tr-uplink-badge"><%:Unknown%></span>
+				</div>
+				<dd class="ou-diag-val ou-missing" id="ou-tr-uplink"><%:Unknown%></dd>
+			</div>
+
+			<div class="ou-diag-item">
+				<div class="ou-diag-item-head">
+					<dt class="ou-diag-term"><%:Internet%></dt>
+					<span class="ou-badge ou-badge-muted" id="ou-tr-internet-badge"><%:Unknown%></span>
+				</div>
+				<dd class="ou-diag-val ou-missing" id="ou-tr-internet"><%:Unknown%></dd>
+			</div>
+
+			<div class="ou-diag-item">
+				<div class="ou-diag-item-head">
+					<dt class="ou-diag-term"><%:WireGuard VPN%></dt>
+					<span class="ou-badge ou-badge-muted" id="ou-tr-vpn-badge"><%:Unknown%></span>
+				</div>
+				<dd class="ou-diag-val ou-missing" id="ou-tr-vpn"><%:Unknown%></dd>
+			</div>
+
+			<div class="ou-diag-item">
+				<div class="ou-diag-item-head">
+					<dt class="ou-diag-term"><%:Controller%></dt>
+					<span class="ou-badge ou-badge-muted" id="ou-tr-controller-badge"><%:Unknown%></span>
+				</div>
+				<dd class="ou-diag-val ou-missing" id="ou-tr-controller"><%:Unknown%></dd>
+			</div>
+
+			<div class="ou-diag-item">
+				<div class="ou-diag-item-head">
+					<dt class="ou-diag-term"><%:WG Handshake Age%></dt>
+					<span class="ou-badge ou-badge-muted" id="ou-tr-handshake-badge"><%:Absent%></span>
+				</div>
+				<dd class="ou-diag-val ou-mono ou-missing" id="ou-tr-handshake"><%:Not available%></dd>
+			</div>
+		</dl>
+	</fieldset>
+
+	<fieldset class="cbi-section">
+		<legend><%:Live Status%></legend>
+		<div class="ou-table-wrap">
+			<table class="cbi-section-table ou-detail-table" id="opal-unifi-table">
+				<tbody>
+					<tr><th scope="row"><%:Service%></th><td id="ou-service" class="ou-missing"><%:Not available%></td></tr>
+					<tr><th scope="row"><%:Adoption & Encryption%></th><td id="ou-adopt" class="ou-missing"><%:Not available%></td></tr>
+					<tr><th scope="row"><%:Configuration & WLAN%></th><td id="ou-config" class="ou-missing"><%:Not available%></td></tr>
+					<tr><th scope="row"><%:Active Route%></th><td id="ou-route" class="ou-missing"><%:Not available%></td></tr>
+					<tr><th scope="row"><%:WireGuard Tunnel%></th><td id="ou-wg" class="ou-missing"><%:Not available%></td></tr>
+					<tr><th scope="row"><%:Wi-Fi & LAN Telemetry%></th><td id="ou-wifi" class="ou-missing"><%:Not available%></td></tr>
+					<tr><th scope="row"><%:Blocked Controller Pushes%></th><td id="ou-blocked" class="ou-missing"><%:Not available%></td></tr>
+					<tr><th scope="row"><%:Last Heartbeat%></th><td id="ou-last" class="ou-missing"><%:Not available%></td></tr>
+				</tbody>
+			</table>
+		</div>
+		<div class="ou-actions" id="ou-actions" role="group" aria-label="<%:Service Controls%>">
+			<button type="button" class="cbi-button cbi-button-apply" onclick="ouControl('restart')"><%:Restart%></button>
+			<button type="button" class="cbi-button cbi-button-neutral" onclick="ouControl('start')"><%:Start%></button>
+			<button type="button" class="cbi-button cbi-button-reset" onclick="ouControl('stop')"><%:Stop%></button>
+		</div>
+	</fieldset>
+
+	<fieldset class="cbi-section">
+		<legend><%:Redacted Logs%></legend>
+		<pre id="ou-logs" class="ou-logs ou-mono"><%:Loading...%></pre>
+	</fieldset>
+</div>
+
+<script type="text/javascript">//<![CDATA[
+(function() {
+	var MISSING = 'Not available';
+	var UNKNOWN = 'Unknown';
+
+	var TRAVEL_MAPS = {
+		mode: {
+			home: { label: 'Home', badge: 'Home', tone: 'ok' },
+			travel: { label: 'Travel', badge: 'Travel', tone: 'info' },
+			unknown: { label: UNKNOWN, badge: UNKNOWN, tone: 'muted' }
+		},
+		uplink: {
+			wan: { label: 'WAN Ethernet', badge: 'WAN', tone: 'ok' },
+			repeater: { label: 'Wi-Fi Repeater', badge: 'Repeater', tone: 'info' },
+			usb: { label: 'USB Tethering', badge: 'USB', tone: 'info' },
+			unknown: { label: UNKNOWN, badge: UNKNOWN, tone: 'muted' }
+		},
+		internet: {
+			online: { label: 'Online', badge: 'Online', tone: 'ok' },
+			captive: { label: 'Captive Portal', badge: 'Captive', tone: 'warn' },
+			offline: { label: 'Offline', badge: 'Offline', tone: 'err' },
+			unknown: { label: UNKNOWN, badge: UNKNOWN, tone: 'muted' }
+		},
+		vpn: {
+			up: { label: 'Up', badge: 'UP', tone: 'ok' },
+			degraded: { label: 'Degraded', badge: 'Degraded', tone: 'warn' },
+			down: { label: 'Down', badge: 'Down', tone: 'err' },
+			unknown: { label: UNKNOWN, badge: UNKNOWN, tone: 'muted' }
+		},
+		controller: {
+			online: { label: 'Online', badge: 'Online', tone: 'ok' },
+			offline: { label: 'Offline', badge: 'Offline', tone: 'err' },
+			unknown: { label: UNKNOWN, badge: UNKNOWN, tone: 'muted' }
+		}
+	};
+
+	function isPresent(v) {
+		return v !== undefined && v !== null && v !== '';
+	}
+
+	function isNumber(v) {
+		return typeof v === 'number' && !isNaN(v) && isFinite(v);
+	}
+
+	function isBool(v) {
+		return typeof v === 'boolean';
+	}
+
+	function fmtText(v, fallback) {
+		return isPresent(v) ? String(v) : (fallback || MISSING);
+	}
+
+	function fmtNum(v, suffix, fallback) {
+		return isNumber(v) ? (String(v) + (suffix || '')) : (fallback || MISSING);
+	}
+
+	function fmtBool(v, yesLabel, noLabel, fallback) {
+		if (!isBool(v)) return fallback || MISSING;
+		return v ? yesLabel : noLabel;
+	}
+
+	function pad2(n) {
+		return (n < 10 ? '0' : '') + String(n);
+	}
+
+	function fmtTimestamp(ts) {
+		if (!isNumber(ts) || ts <= 0) return MISSING;
+		var d = new Date(ts * 1000);
+		if (isNaN(d.getTime())) return MISSING;
+		return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) +
+			' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+	}
+
+	function setText(id, text, isMissing) {
+		var el = document.getElementById(id);
+		if (!el) return;
+		el.textContent = text;
+		if (isMissing) {
+			if (el.className.indexOf('ou-missing') === -1) {
+				el.className = (el.className ? el.className + ' ' : '') + 'ou-missing';
+			}
+		} else {
+			el.className = el.className.replace(/\bou-missing\b/g, '').replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
+		}
+	}
+
+	function setBadge(id, text, tone) {
+		var el = document.getElementById(id);
+		if (!el) return;
+		el.textContent = text;
+		el.className = 'ou-badge ou-badge-' + (tone || 'muted');
+	}
+
+	function setControlsDisabled(disabled) {
+		var wrap = document.getElementById('ou-actions');
+		if (!wrap || !wrap.getElementsByTagName) return;
+		var btns = wrap.getElementsByTagName('button');
+		for (var i = 0; i < btns.length; i++) {
+			btns[i].disabled = !!disabled;
+		}
+	}
+
+	function resolveEnum(field, rawVal) {
+		var map = TRAVEL_MAPS[field];
+		if (typeof rawVal === 'string' && Object.prototype.hasOwnProperty.call(map, rawVal)) {
+			return { key: rawVal, info: map[rawVal] };
+		}
+		return { key: 'unknown', info: map.unknown };
+	}
+
+	function renderTravel(tr, endpointUnavailable, telemetryStale, staleAgeSec, wgDown) {
+		if (endpointUnavailable) {
+			setBadge('ou-tr-overall-badge', 'Unavailable', 'err');
+			setText('ou-tr-summary', 'Travel diagnostics unavailable (status endpoint did not respond).', true);
+		}
+		var hasTravel = tr && typeof tr === 'object';
+		var modeR = resolveEnum('mode', hasTravel ? tr.mode : null);
+		var uplinkR = resolveEnum('uplink', hasTravel ? tr.uplink : null);
+		var inetR = resolveEnum('internet', hasTravel ? tr.internet : null);
+		var vpnR = resolveEnum('vpn', hasTravel ? tr.vpn : null);
+		var ctrlR = resolveEnum('controller', hasTravel ? tr.controller : null);
+		// Older payloads report vpn:"unknown" even when wg_up is false; treat a known
+		// down tunnel as "down" so the VPN tile is never silently muted/Unknown.
+		if (wgDown === true && vpnR.key === 'unknown') {
+			vpnR = resolveEnum('vpn', 'down');
+		}
+
+		setBadge('ou-tr-mode-badge', modeR.info.badge, modeR.info.tone);
+		setText('ou-tr-mode', modeR.info.label, modeR.key === 'unknown');
+
+		setBadge('ou-tr-uplink-badge', uplinkR.info.badge, uplinkR.info.tone);
+		setText('ou-tr-uplink', uplinkR.info.label, uplinkR.key === 'unknown');
+
+		setBadge('ou-tr-internet-badge', inetR.info.badge, inetR.info.tone);
+		setText('ou-tr-internet', inetR.info.label, inetR.key === 'unknown');
+
+		setBadge('ou-tr-vpn-badge', vpnR.info.badge, vpnR.info.tone);
+		setText('ou-tr-vpn', vpnR.info.label, vpnR.key === 'unknown');
+
+		setBadge('ou-tr-controller-badge', ctrlR.info.badge, ctrlR.info.tone);
+		setText('ou-tr-controller', ctrlR.info.label, ctrlR.key === 'unknown');
+
+		var hsAge = (hasTravel && isNumber(tr.handshake_age_s) && tr.handshake_age_s >= 0) ? tr.handshake_age_s : null;
+		if (hsAge !== null) {
+			var stale = hsAge > 180;
+			setBadge('ou-tr-handshake-badge', stale ? 'Stale' : 'Fresh', stale ? 'warn' : 'ok');
+			setText('ou-tr-handshake', String(hsAge) + 's ago', false);
+		} else {
+			setBadge('ou-tr-handshake-badge', 'Absent', 'muted');
+			setText('ou-tr-handshake', MISSING, true);
+		}
+
+		if (endpointUnavailable) return;
+
+		if (telemetryStale) {
+			setBadge('ou-tr-overall-badge', 'Stale', 'warn');
+			setText('ou-tr-summary', 'Travel diagnostics are stale' + (isNumber(staleAgeSec) ? (' (last update ' + String(staleAgeSec) + 's ago)') : '') + ' — values below may be outdated.', false);
+			return;
+		}
+
+		if (!hasTravel) {
+			setBadge('ou-tr-overall-badge', UNKNOWN, 'muted');
+			setText('ou-tr-summary', 'No travel diagnostic object reported yet — all indicators remain Unknown.', true);
+			return;
+		}
+
+		var unknownCount = 0;
+		if (modeR.key === 'unknown') unknownCount++;
+		if (uplinkR.key === 'unknown') unknownCount++;
+		if (inetR.key === 'unknown') unknownCount++;
+		if (vpnR.key === 'unknown') unknownCount++;
+		if (ctrlR.key === 'unknown') unknownCount++;
+
+		if (unknownCount === 5) {
+			setBadge('ou-tr-overall-badge', UNKNOWN, 'muted');
+			setText('ou-tr-summary', 'No diagnostic proof available — all travel indicators remain Unknown.', true);
+		} else if (inetR.key === 'captive') {
+			setBadge('ou-tr-overall-badge', 'Captive Portal', 'warn');
+			setText('ou-tr-summary', 'Captive portal detected on ' + uplinkR.info.label + ' — WireGuard and controller may stay blocked until portal sign-in.', false);
+		} else if (inetR.key === 'offline') {
+			setBadge('ou-tr-overall-badge', 'Offline', 'err');
+			setText('ou-tr-summary', 'Internet is offline (' + uplinkR.info.label + ') — controller is ' + ctrlR.info.label + '.', false);
+		} else if (vpnR.key === 'degraded') {
+			setBadge('ou-tr-overall-badge', 'VPN Degraded', 'warn');
+			setText('ou-tr-summary', 'WireGuard tunnel degraded in ' + modeR.info.label + ' mode (handshake: ' + (hsAge !== null ? (String(hsAge) + 's ago') : MISSING) + ').', false);
+		} else if (modeR.key === 'travel' && vpnR.key === 'down') {
+			setBadge('ou-tr-overall-badge', 'VPN Down', 'err');
+			setText('ou-tr-summary', 'Travel mode active (' + uplinkR.info.label + ') while WireGuard is down — controller: ' + ctrlR.info.label + '.', false);
+		} else if (vpnR.key === 'down') {
+			setBadge('ou-tr-overall-badge', 'VPN Down', 'warn');
+			setText('ou-tr-summary', 'WireGuard tunnel is down in ' + modeR.info.label + ' mode — controller: ' + ctrlR.info.label + '.', false);
+		} else if (modeR.key === 'travel' && inetR.key === 'online' && vpnR.key === 'up' && ctrlR.key === 'online') {
+			setBadge('ou-tr-overall-badge', 'Travel Ready', 'ok');
+			setText('ou-tr-summary', 'Travel mode via ' + uplinkR.info.label + ' — Internet online, WireGuard up and controller online.', false);
+		} else if (modeR.key === 'travel' && inetR.key === 'unknown' && vpnR.key === 'up' && ctrlR.key === 'online') {
+			setBadge('ou-tr-overall-badge', 'Travel (Partial)', 'info');
+			setText('ou-tr-summary', 'Travel mode active (uplink: ' + uplinkR.info.label + ') — WireGuard up and controller online; Internet status is Unknown (unverified).', false);
+		} else if (modeR.key === 'home' && ctrlR.key === 'online' && vpnR.key === 'up') {
+			setBadge('ou-tr-overall-badge', 'Home Direct', 'ok');
+			setText('ou-tr-summary', 'Home mode via ' + uplinkR.info.label + ' — controller online (VPN: ' + vpnR.info.label + ').', false);
+		} else if (modeR.key === 'home' && ctrlR.key === 'online') {
+			setBadge('ou-tr-overall-badge', 'Home (VPN Unknown)', 'warn');
+			setText('ou-tr-summary', 'Home mode via ' + uplinkR.info.label + ' — controller online, but WireGuard status is Unknown (no handshake proof).', false);
+		} else {
+			setBadge('ou-tr-overall-badge', unknownCount > 0 ? 'Partial' : 'Observed', unknownCount > 0 ? 'warn' : 'info');
+			setText('ou-tr-summary', 'Mode: ' + modeR.info.label + ' | Uplink: ' + uplinkR.info.label + ' | Internet: ' + inetR.info.label + ' | VPN: ' + vpnR.info.label + ' | Controller: ' + ctrlR.info.label, false);
+		}
+	}
+
+	function ouRender(data) {
+		if (!data || typeof data !== 'object') {
+			setBadge('ou-overall-badge', 'Unavailable', 'err');
+			setText('ou-overall-summary', 'Status endpoint unavailable', true);
+			setText('ou-updated', MISSING, true);
+
+			setBadge('ou-badge-service', 'Unavailable', 'err');
+			setText('ou-card-service-val', MISSING, true);
+			setText('ou-card-service-meta', 'State file: ' + MISSING, true);
+
+			setBadge('ou-badge-adopt', 'Unavailable', 'muted');
+			setText('ou-card-adopt-val', MISSING, true);
+			setText('ou-card-adopt-meta', 'Profile: ' + MISSING, true);
+
+			setBadge('ou-badge-route', 'Unavailable', 'muted');
+			setText('ou-card-route-val', MISSING, true);
+			setText('ou-card-route-meta', 'WireGuard: ' + MISSING, true);
+
+			setBadge('ou-badge-telemetry', 'Unavailable', 'muted');
+			setText('ou-card-telemetry-val', MISSING, true);
+			setText('ou-card-telemetry-meta', 'Blocked pushes: ' + MISSING, true);
+
+			renderTravel(null, true);
+
+			setText('ou-service', MISSING, true);
+			setText('ou-adopt', MISSING, true);
+			setText('ou-config', MISSING, true);
+			setText('ou-route', MISSING, true);
+			setText('ou-wg', MISSING, true);
+			setText('ou-wifi', MISSING, true);
+			setText('ou-blocked', MISSING, true);
+			setText('ou-last', MISSING, true);
+			setText('ou-logs', '(status endpoint unavailable)', false);
+			return;
+		}
+
+		var st = (data.status && typeof data.status === 'object') ? data.status : {};
+		var hasStatus = Object.keys(st).length > 0;
+		var tr = (st.travel && typeof st.travel === 'object')
+			? st.travel
+			: ((data.travel && typeof data.travel === 'object') ? data.travel : null);
+
+		var runningKnown = isBool(data.running);
+		var running = runningKnown ? data.running : false;
+		var statePresentText = fmtBool(data.state_present, 'saved', 'absent', MISSING);
+		var pidText = isPresent(data.pid) ? String(data.pid) : MISSING;
+
+		// Overall topbar + staleness detection
+		var nowSec = Math.floor(Date.now() / 1000);
+		var intervalSec = (isNumber(st.interval) && st.interval > 0) ? st.interval : 15;
+		var staleThreshold = Math.max(intervalSec * 3, 60);
+		var hasUpdated = isNumber(st.updated) && st.updated > 0;
+		var statusAge = hasUpdated ? (nowSec - st.updated) : null;
+		var statusTimestampStale = (statusAge !== null && statusAge > staleThreshold);
+		var statusFlagStale = (st.stale === true || data.stale === true);
+		var telemetryStale = statusFlagStale || statusTimestampStale;
+		var handshakeAge = (tr && isNumber(tr.handshake_age_s) && tr.handshake_age_s >= 0)
+			? tr.handshake_age_s
+			: ((st.wg_up === true && isNumber(st.wg_handshake_age) && st.wg_handshake_age >= 0) ? st.wg_handshake_age : null);
+		var wgDown = (st.wg_up === false) || ((tr && tr.vpn === 'down') === true);
+		var wgStale = !wgDown && ((tr && tr.vpn === 'degraded') || (handshakeAge !== null && handshakeAge > 180));
+		var wgUnverified = !wgDown && !wgStale && (st.wg_up === true) && (handshakeAge === null) && (!tr || tr.vpn === 'unknown');
+
+		var updatedText = fmtTimestamp(st.updated);
+		if (updatedText !== MISSING && telemetryStale) {
+			updatedText += ' (stale' + (statusAge !== null ? (', ' + String(statusAge) + 's ago') : '') + ')';
+		}
+		setText('ou-updated', updatedText, updatedText === MISSING);
+
+		if (!runningKnown) {
+			setBadge('ou-overall-badge', UNKNOWN, 'muted');
+			setText('ou-overall-summary', 'Service state not reported', true);
+		} else if (!running) {
+			setBadge('ou-overall-badge', 'Stopped', 'err');
+			setText('ou-overall-summary', 'Agent process is not running (state file: ' + statePresentText + ')', false);
+		} else if (!hasStatus) {
+			setBadge('ou-overall-badge', 'Starting', 'warn');
+			setText('ou-overall-summary', 'Process active (PID ' + pidText + '), awaiting first status file', false);
+		} else if (st.ok === false) {
+			setBadge('ou-overall-badge', 'Degraded', 'err');
+			setText('ou-overall-summary', 'Heartbeat error: ' + fmtText(st.last_err || st.last_action, 'unspecified error'), false);
+		} else if (telemetryStale) {
+			setBadge('ou-overall-badge', 'Stale', 'warn');
+			setText('ou-overall-summary', 'Agent telemetry is stale' + (statusAge !== null ? (' (last update ' + String(statusAge) + 's ago)') : '') + ' — awaiting fresh heartbeat', false);
+		} else if (wgDown) {
+			setBadge('ou-overall-badge', 'WG Down', (tr && tr.mode === 'travel') ? 'err' : 'warn');
+			setText('ou-overall-summary', 'WireGuard tunnel is down' + (isPresent(st.route_via) ? (' — active route: ' + String(st.route_via)) : '') + ' — check wgclient1.', false);
+		} else if (wgStale) {
+			setBadge('ou-overall-badge', 'Stale', 'warn');
+			setText('ou-overall-summary', 'WireGuard handshake is stale' + (handshakeAge !== null ? (' (' + String(handshakeAge) + 's ago)') : ' (degraded)'), false);
+		} else if (wgUnverified) {
+			setBadge('ou-overall-badge', 'WG Unverified', 'warn');
+			setText('ou-overall-summary', 'WireGuard interface is up, but no handshake has been observed yet — VPN state unverified.', false);
+		} else if (st.adopted === true && st.use_gcm === true && st.ok === true && hasUpdated) {
+			setBadge('ou-overall-badge', 'Healthy', 'ok');
+			setText('ou-overall-summary', 'Adopted via ' + fmtText(st.route_via) + ' (AES-128-GCM)', false);
+		} else if (st.adopted === true && st.use_gcm === true && st.ok === true && !hasUpdated) {
+			setBadge('ou-overall-badge', 'Active', 'warn');
+			setText('ou-overall-summary', 'Running (PID ' + pidText + ') — last update timestamp missing', false);
+		} else {
+			setBadge('ou-overall-badge', 'Active', 'warn');
+			setText('ou-overall-summary', 'Running (PID ' + pidText + ') — Adoption: ' + fmtBool(st.adopted, 'Adopted', 'Pending', MISSING), false);
+		}
+
+		// Card 1: Service
+		if (!runningKnown) {
+			setBadge('ou-badge-service', UNKNOWN, 'muted');
+			setText('ou-card-service-val', MISSING, true);
+		} else if (running) {
+			setBadge('ou-badge-service', 'Running', 'ok');
+			setText('ou-card-service-val', 'PID ' + pidText, pidText === MISSING);
+		} else {
+			setBadge('ou-badge-service', 'Stopped', 'err');
+			setText('ou-card-service-val', 'Stopped', false);
+		}
+		setText('ou-card-service-meta', 'State file: ' + statePresentText, statePresentText === MISSING);
+
+		// Card 2: Adoption & Crypto
+		var adoptText = fmtBool(st.adopted, 'Adopted', 'Pending Adoption', MISSING);
+		var cryptoText = fmtBool(st.use_gcm, 'AES-128-GCM', 'AES-128-CBC', MISSING);
+		var profileText = fmtText(st.profile);
+		if (st.adopted === true && st.use_gcm === true) {
+			setBadge('ou-badge-adopt', 'GCM', 'ok');
+		} else if (isBool(st.adopted)) {
+			setBadge('ou-badge-adopt', st.adopted ? 'CBC' : 'Pending', 'warn');
+		} else {
+			setBadge('ou-badge-adopt', 'Missing', 'muted');
+		}
+		setText('ou-card-adopt-val', adoptText, adoptText === MISSING);
+		setText('ou-card-adopt-meta', 'Crypto: ' + cryptoText + ' | Profile: ' + profileText, cryptoText === MISSING && profileText === MISSING);
+
+		// Card 3: Route & WireGuard
+		var routeViaText = fmtText(st.route_via);
+		var srcIpText = fmtText(st.src_ip);
+		var wgStateText = fmtBool(st.wg_up, 'UP', 'Down', MISSING);
+		var wgAgeText = fmtNum(st.wg_handshake_age, 's ago');
+		if (isPresent(st.route_via)) {
+			if (wgDown) {
+				setBadge('ou-badge-route', 'WG Down', (tr && tr.mode === 'travel') ? 'err' : 'warn');
+			} else if (st.wg_up === true && wgStale) {
+				setBadge('ou-badge-route', 'WG Stale', 'warn');
+			} else if (wgUnverified) {
+				setBadge('ou-badge-route', 'WG Unverified', 'warn');
+			} else {
+				setBadge('ou-badge-route', st.wg_up === true ? 'WG UP' : (st.wg_up === false ? 'Direct' : 'Active'), st.wg_up === true ? 'ok' : 'warn');
+			}
+		} else {
+			setBadge('ou-badge-route', 'Missing', 'muted');
+		}
+		setText('ou-card-route-val', routeViaText, routeViaText === MISSING);
+		setText('ou-card-route-meta', 'Source: ' + srcIpText + ' | WG: ' + wgStateText + (st.wg_up === true ? (' (' + wgAgeText + ')') : ''), routeViaText === MISSING && srcIpText === MISSING && wgStateText === MISSING);
+
+		// Card 4: Telemetry & Guardrails
+		var vapsText = fmtNum(st.vaps);
+		var wifiClientsText = fmtNum(st.clients);
+		var wiredClientsText = fmtNum(st.wired_clients);
+		var blockedText = fmtNum(st.blocked);
+		if (isNumber(st.clients) || isNumber(st.wired_clients)) {
+			var totalClients = (isNumber(st.clients) ? st.clients : 0) + (isNumber(st.wired_clients) ? st.wired_clients : 0);
+			setBadge('ou-badge-telemetry', String(totalClients) + ' clients', 'ok');
+			setText('ou-card-telemetry-val', 'Wi-Fi: ' + wifiClientsText + ' | LAN: ' + wiredClientsText, false);
+		} else {
+			setBadge('ou-badge-telemetry', 'Missing', 'muted');
+			setText('ou-card-telemetry-val', MISSING, true);
+		}
+		setText('ou-card-telemetry-meta', 'VAPs: ' + vapsText + ' | Blocked pushes: ' + blockedText, vapsText === MISSING && blockedText === MISSING);
+
+		// Travel & WireGuard Diagnostics (honest unknown values when no proof)
+		renderTravel(tr, false, telemetryStale, statusAge, wgDown);
+
+		// Detailed table rows (explicit missing values everywhere)
+		var serviceRow = !runningKnown
+			? MISSING
+			: (running
+				? ('Running (PID ' + pidText + ') — State file: ' + statePresentText)
+				: ('Stopped — State file: ' + statePresentText));
+		setText('ou-service', serviceRow, !runningKnown);
+
+		var adoptRow = !hasStatus
+			? MISSING
+			: (adoptText + ' | Encryption: ' + cryptoText + ' | Profile: ' + profileText);
+		setText('ou-adopt', adoptRow, !hasStatus);
+
+		var cfgverText = fmtText(st.cfgversion);
+		var wlanIdText = fmtBool(st.has_wlan_id, 'linked', 'missing', MISSING);
+		var configRow = (!isPresent(st.cfgversion) && !isBool(st.has_wlan_id))
+			? MISSING
+			: ('cfgversion: ' + cfgverText + ' | WLAN ID: ' + wlanIdText);
+		setText('ou-config', configRow, configRow === MISSING);
+
+		var controllerText = fmtText(st.controller);
+		var routeRow = (!isPresent(st.route_via) && !isPresent(st.src_ip) && !isPresent(st.controller))
+			? MISSING
+			: (routeViaText + ' (src: ' + srcIpText + ') -> ' + controllerText);
+		setText('ou-route', routeRow, routeRow === MISSING);
+
+		var wgRow = !isBool(st.wg_up)
+			? MISSING
+			: (st.wg_up
+				? ('UP (handshake: ' + wgAgeText + ')')
+				: 'Down');
+		setText('ou-wg', wgRow, wgRow === MISSING);
+
+		var wifiRow = (!isNumber(st.vaps) && !isNumber(st.clients) && !isNumber(st.wired_clients) && !isBool(st.has_wlan_id))
+			? MISSING
+			: ('VAPs: ' + vapsText + ' | Wi-Fi: ' + wifiClientsText + ' | Wired LAN: ' + wiredClientsText + ' | WLAN ID: ' + wlanIdText);
+		setText('ou-wifi', wifiRow, wifiRow === MISSING);
+
+		setText('ou-blocked', blockedText, blockedText === MISSING);
+
+		var lastRow;
+		if (!hasStatus) {
+			lastRow = MISSING;
+		} else {
+			var okText = fmtBool(st.ok, 'OK', 'Error', MISSING);
+			var httpText = fmtNum(st.last_status);
+			var actionText = fmtText(st.last_action);
+			var intervalText = fmtNum(st.interval, 's');
+			lastRow = okText + ' | HTTP: ' + httpText + ' | Action: ' + actionText + ' | Interval: ' + intervalText;
+			if (isPresent(st.last_err)) {
+				lastRow += ' | Error: ' + String(st.last_err);
+			}
+		}
+		setText('ou-last', lastRow, lastRow === MISSING);
+
+		setText('ou-logs', isPresent(data.logs) ? String(data.logs) : '(no logs yet)', false);
+	}
+
+	window.ouRender = ouRender;
+
+	window.ouRefresh = function() {
+		XHR.get('<%=url("admin/services/opal_unifi/json_status")%>', null, function(x, data) {
+			ouRender(data);
+		});
+	};
+
+	window.ouControl = function(act) {
+		setControlsDisabled(true);
+		XHR.post('<%=url("admin/services/opal_unifi/control")%>', { act: act, token: '<%=token%>' }, function() {
+			setTimeout(function() {
+				setControlsDisabled(false);
+				ouRefresh();
+			}, 1500);
+		});
+	};
+
+	window.ouRefresh();
+	setInterval(window.ouRefresh, 5000);
+})();
+//]]></script>
+<%+footer%>

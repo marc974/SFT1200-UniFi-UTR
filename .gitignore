@@ -1,0 +1,8 @@
+opal.local.json
+.deps/
+refs/
+*.tar.gz
+*-local.txt
+__pycache__/
+*.pyc
+.vscode/

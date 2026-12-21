@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+
+USE_PROCD=1
+START=99
+STOP=10
+
+start_service() {
+	local enabled
+	enabled="$(uci -q get opal_unifi.main.enabled || echo 0)"
+	[ "$enabled" = "1" ] || return 0
+
+	umask 077
+	mkdir -p /etc/opal-unifi
+	chmod 700 /etc/opal-unifi
+
+	procd_open_instance opal_unifi
+	procd_set_param command /usr/bin/lua /usr/lib/opal-unifi/opal_run.lua --daemon --uci
+	procd_set_param respawn 3600 10 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger "opal_unifi"
+}

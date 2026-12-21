@@ -1,0 +1,12 @@
+{
+  "host_key_pin": "REPLACE_WITH_SHA256_DROPBEAR_HOST_KEY",
+  "client_key_pin": "REPLACE_WITH_SHA256_SSH_CLIENT_PUBKEY",
+  "lan_source_ip": "192.168.8.100",
+  "opal_lan_ip": "192.168.8.1",
+  "ssh_dir": "REPLACE_WITH_LOCAL_SSH_DIR",
+  "key_comment": "opal-unifi-admin",
+  "backup_path": "REPLACE_WITH_BACKUP_TAR_GZ_PATH",
+  "backup_sha256": "REPLACE_WITH_BACKUP_SHA256_UPPERCASE",
+  "controller_ip": "10.0.0.1",
+  "wlan_id": ""
+}

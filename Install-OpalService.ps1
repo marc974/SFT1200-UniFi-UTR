@@ -1,0 +1,375 @@
+param(
+    [ValidateSet('Install','Status','Logs','Restart','Uninstall')] [string]$Mode = 'Status',
+    [string]$ConfigPath = (Join-Path $PSScriptRoot 'opal.local.json')
+)
+$ErrorActionPreference = 'Stop'
+Set-Location $PSScriptRoot
+
+if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
+    throw "Config file not found: '$ConfigPath'. Copy 'opal.local.json.example' to 'opal.local.json' and fill in your local values."
+}
+$cfg = Get-Content -Raw -LiteralPath $ConfigPath | ConvertFrom-Json
+
+function Get-RequiredConfigValue {
+    param([object]$Config, [string]$Name)
+    $val = [string]$Config.$Name
+    if ([string]::IsNullOrWhiteSpace($val) -or $val -match 'REPLACE_WITH_') {
+        throw "Invalid or placeholder config value '$Name' in '$ConfigPath'."
+    }
+    return $val.Trim()
+}
+
+function Assert-IPv4 {
+    param([string]$Value, [string]$Name)
+    if ($Value -notmatch '^([0-9]{1,3}\.){3}[0-9]{1,3}$') {
+        throw "Invalid IPv4 address for '$Name': '$Value'."
+    }
+}
+
+$pin          = Get-RequiredConfigValue $cfg 'host_key_pin'
+$clientPin    = Get-RequiredConfigValue $cfg 'client_key_pin'
+$lanSourceIp  = Get-RequiredConfigValue $cfg 'lan_source_ip'
+$sshDirRaw    = Get-RequiredConfigValue $cfg 'ssh_dir'
+$dir          = [Environment]::ExpandEnvironmentVariables($sshDirRaw)
+
+$opalLanIp    = if ([string]::IsNullOrWhiteSpace([string]$cfg.opal_lan_ip)) { '192.168.8.1' } else { ([string]$cfg.opal_lan_ip).Trim() }
+$controllerIp = if ([string]::IsNullOrWhiteSpace([string]$cfg.controller_ip)) { '10.0.0.1' } else { ([string]$cfg.controller_ip).Trim() }
+$wlanId       = if ($null -eq $cfg.wlan_id) { '' } else { ([string]$cfg.wlan_id).Trim() }
+
+Assert-IPv4 $lanSourceIp 'lan_source_ip'
+Assert-IPv4 $opalLanIp 'opal_lan_ip'
+Assert-IPv4 $controllerIp 'controller_ip'
+if ($wlanId -ne '' -and ($wlanId -match 'REPLACE_WITH_' -or $wlanId -cnotmatch '^[A-Za-z0-9-]+$')) {
+    throw "Invalid optional 'wlan_id' in '$ConfigPath': must be empty or match ^[A-Za-z0-9-]+$."
+}
+
+if (((ssh-keygen.exe -lf "$dir\known_hosts") -split ' ')[1] -cne $pin) { throw 'Host pin mismatch' }
+if (((ssh-keygen.exe -lf "$dir\opal.pub") -split ' ')[1] -cne $clientPin) { throw 'Key mismatch' }
+
+$sshOpts = @(
+    '-F','NUL','-T','-b',$lanSourceIp,
+    '-i',"$dir\opal",'-o','IdentitiesOnly=yes','-o','BatchMode=yes',
+    '-o','HostKeyAlgorithms=+ssh-rsa','-o','PubkeyAcceptedAlgorithms=+ssh-rsa',
+    '-o','PreferredAuthentications=publickey',
+    '-o','StrictHostKeyChecking=yes','-o',"UserKnownHostsFile=$dir\known_hosts",
+    '-o','GlobalKnownHostsFile=NUL','-o','UpdateHostKeys=no',
+    '-o','ClearAllForwardings=yes','-o','ForwardAgent=no','-o','ConnectTimeout=7'
+)
+
+$header = @'
+set -eu
+cat /tmp/sysinfo/model /tmp/sysinfo/board_name 2>/dev/null | grep -Eiq '(^|[^[:alnum:]])sft-?1200([^[:alnum:]]|$)' || exit 20
+set -- $SSH_CONNECTION
+test "$1" = __LAN_SOURCE_IP__ && test "$3" = __OPAL_LAN_IP__ || exit 21
+echo OPAL_LAN_OK
+
+check_router() {
+    test -d /sys/class/net/br-lan/brif/eth0.1 || return 1
+    ip -4 route get __CONTROLLER_IP__ >/dev/null 2>&1 || return 1
+    pidof dnsmasq >/dev/null || return 1
+    pidof uhttpd >/dev/null || return 1
+    iptables -t nat -S POSTROUTING | grep -q 'MASQUERADE\|zone_wan_postrouting' || return 1
+    return 0
+}
+'@
+$header = $header.
+    Replace('__LAN_SOURCE_IP__', $lanSourceIp).
+    Replace('__OPAL_LAN_IP__', $opalLanIp).
+    Replace('__CONTROLLER_IP__', $controllerIp)
+
+$sb = [Text.StringBuilder]::new()
+[void]$sb.AppendLine($header)
+
+if ($Mode -eq 'Install') {
+    $backupRaw    = Get-RequiredConfigValue $cfg 'backup_path'
+    $backup       = [Environment]::ExpandEnvironmentVariables($backupRaw)
+    $backupSha256 = Get-RequiredConfigValue $cfg 'backup_sha256'
+    if ((Get-FileHash $backup -Algorithm SHA256).Hash -ine $backupSha256) {
+        throw 'Backup hash mismatch'
+    }
+
+    $inflatePath = Join-Path $PSScriptRoot 'refs\openUF\openuf\inflate.lua'
+    if (-not (Test-Path -LiteralPath $inflatePath -PathType Leaf)) {
+        $fallbackInflate = Join-Path $PSScriptRoot 'inflate.lua'
+        if (Test-Path -LiteralPath $fallbackInflate -PathType Leaf) {
+            $inflatePath = $fallbackInflate
+        } else {
+            throw "Missing dependency '$inflatePath'. The 'refs/' directory is git-ignored (.gitignore); place openUF's inflate.lua at '$PSScriptRoot\refs\openUF\openuf\inflate.lua' (or '$fallbackInflate') before running Install."
+        }
+    }
+    $inflateText = ([IO.File]::ReadAllText($inflatePath)).Replace("`r","")
+    if ([string]::IsNullOrWhiteSpace($inflateText)) {
+        throw "Invalid dependency '$inflatePath': file is empty."
+    }
+
+    $luaFiles = [ordered]@{
+        'crypto_pure.lua'  = ([IO.File]::ReadAllText("$PSScriptRoot\crypto_pure.lua")).Replace("`r","")
+        'agent.lua'        = ([IO.File]::ReadAllText("$PSScriptRoot\agent.lua")).Replace("`r","")
+        'inflate.lua'      = $inflateText
+        'opal.lua'         = ([IO.File]::ReadAllText("$PSScriptRoot\opal.lua")).Replace("`r","")
+        'travel.lua'       = ([IO.File]::ReadAllText("$PSScriptRoot\travel.lua")).Replace("`r","")
+        'state_store.lua'  = ([IO.File]::ReadAllText("$PSScriptRoot\state_store.lua")).Replace("`r","")
+        'wifi_collect.lua' = ([IO.File]::ReadAllText("$PSScriptRoot\wifi_collect.lua")).Replace("`r","")
+        'port_collect.lua' = ([IO.File]::ReadAllText("$PSScriptRoot\port_collect.lua")).Replace("`r","")
+        'wifi_sync.lua'    = ([IO.File]::ReadAllText("$PSScriptRoot\wifi_sync.lua")).Replace("`r","")
+        'port_sync.lua'    = ([IO.File]::ReadAllText("$PSScriptRoot\port_sync.lua")).Replace("`r","")
+        'opal_run.lua'     = ([IO.File]::ReadAllText("$PSScriptRoot\opal_run.lua")).Replace("`r","")
+    }
+    $initText    = ([IO.File]::ReadAllText("$PSScriptRoot\service\opal-unifi.init")).Replace("`r","")
+    $uciText     = ([IO.File]::ReadAllText("$PSScriptRoot\service\opal_unifi.uci")).Replace("`r","")
+    $uciText     = $uciText -replace "option controller_ip '[^']*'", "option controller_ip '$controllerIp'"
+    $hotplugText = ([IO.File]::ReadAllText("$PSScriptRoot\service\99-opal-unifi.hotplug")).Replace("`r","")
+    $luciCtrl    = ([IO.File]::ReadAllText("$PSScriptRoot\luci\controller\opal_unifi.lua")).Replace("`r","")
+    $luciCbi     = ([IO.File]::ReadAllText("$PSScriptRoot\luci\model\cbi\opal_unifi.lua")).Replace("`r","")
+    $luciView    = ([IO.File]::ReadAllText("$PSScriptRoot\luci\view\opal_unifi\status.htm")).Replace("`r","")
+
+    [void]$sb.AppendLine(@'
+check_router || exit 30
+echo BEFORE_OK
+
+/etc/init.d/opal-unifi stop 2>/dev/null || true
+mkdir -p /usr/lib/opal-unifi /etc/opal-unifi /etc/hotplug.d/iface /usr/lib/lua/luci/controller /usr/lib/lua/luci/model/cbi /usr/lib/lua/luci/view/opal_unifi
+chmod 755 /usr/lib/opal-unifi
+chmod 700 /etc/opal-unifi
+test -f /etc/opal-unifi/state.json && chmod 600 /etc/opal-unifi/state.json || true
+if [ ! -d /etc/opal-unifi/preinstall-uci ]; then
+    mkdir -p /etc/opal-unifi/preinstall-uci
+    chmod 700 /etc/opal-unifi/preinstall-uci
+    if uci -q get network.vlan_lan.ports > /etc/opal-unifi/preinstall-uci/vlan_lan_ports 2>/dev/null; then
+        chmod 600 /etc/opal-unifi/preinstall-uci/vlan_lan_ports
+    else
+        rm -f /etc/opal-unifi/preinstall-uci/vlan_lan_ports
+    fi
+    for sec in default_radio0 default_radio1; do
+        if uci -q get "wireless.$sec" >/dev/null 2>&1; then
+            uci show "wireless.$sec" > "/etc/opal-unifi/preinstall-uci/$sec.uci"
+            chmod 600 "/etc/opal-unifi/preinstall-uci/$sec.uci"
+        fi
+    done
+fi
+'@)
+
+    foreach ($kv in $luaFiles.GetEnumerator()) {
+        $marker = "EOF_INST_" + ($kv.Key -replace '[^A-Za-z0-9]','_').ToUpper()
+        [void]$sb.AppendLine("cat <<'$marker' > /usr/lib/opal-unifi/$($kv.Key)")
+        [void]$sb.AppendLine($kv.Value.TrimEnd("`n"))
+        [void]$sb.AppendLine($marker)
+    }
+
+    [void]$sb.AppendLine("if [ ! -f /etc/config/opal_unifi ]; then")
+    [void]$sb.AppendLine("cat <<'EOF_UCI' > /etc/config/opal_unifi")
+    [void]$sb.AppendLine($uciText.TrimEnd("`n"))
+    [void]$sb.AppendLine("EOF_UCI")
+    if ($wlanId -ne '') {
+        [void]$sb.AppendLine("  uci set opal_unifi.main.wlan_id='$wlanId'")
+        [void]$sb.AppendLine("  uci commit opal_unifi")
+    }
+    [void]$sb.AppendLine("else")
+    [void]$sb.AppendLine("  uci -q get opal_unifi.main.controller_ip >/dev/null || uci set opal_unifi.main.controller_ip='$controllerIp'")
+    [void]$sb.AppendLine("  uci -q get opal_unifi.main.transport_mode >/dev/null || uci set opal_unifi.main.transport_mode='auto'")
+    [void]$sb.AppendLine("  uci -q get opal_unifi.main.wg_iface >/dev/null || uci set opal_unifi.main.wg_iface='wgclient1'")
+    if ($wlanId -ne '') {
+        [void]$sb.AppendLine("  uci -q get opal_unifi.main.wlan_id >/dev/null || uci set opal_unifi.main.wlan_id='$wlanId'")
+    }
+    [void]$sb.AppendLine("  uci -q get opal_unifi.main.wifi_sync >/dev/null || uci set opal_unifi.main.wifi_sync='1'")
+    [void]$sb.AppendLine("  uci commit opal_unifi")
+    [void]$sb.AppendLine("fi")
+
+    [void]$sb.AppendLine("cat <<'EOF_INIT' > /etc/init.d/opal-unifi")
+    [void]$sb.AppendLine($initText.TrimEnd("`n"))
+    [void]$sb.AppendLine("EOF_INIT")
+
+    [void]$sb.AppendLine("cat <<'EOF_HOTPLUG' > /etc/hotplug.d/iface/99-opal-unifi")
+    [void]$sb.AppendLine($hotplugText.TrimEnd("`n"))
+    [void]$sb.AppendLine("EOF_HOTPLUG")
+
+    [void]$sb.AppendLine("cat <<'EOF_LUCI_CTRL' > /usr/lib/lua/luci/controller/opal_unifi.lua")
+    [void]$sb.AppendLine($luciCtrl.TrimEnd("`n"))
+    [void]$sb.AppendLine("EOF_LUCI_CTRL")
+
+    [void]$sb.AppendLine("cat <<'EOF_LUCI_CBI' > /usr/lib/lua/luci/model/cbi/opal_unifi.lua")
+    [void]$sb.AppendLine($luciCbi.TrimEnd("`n"))
+    [void]$sb.AppendLine("EOF_LUCI_CBI")
+
+    [void]$sb.AppendLine("cat <<'EOF_LUCI_VIEW' > /usr/lib/lua/luci/view/opal_unifi/status.htm")
+    [void]$sb.AppendLine($luciView.TrimEnd("`n"))
+    [void]$sb.AppendLine("EOF_LUCI_VIEW")
+
+    [void]$sb.AppendLine(@'
+# Idempotent, strictly bounded migration of the isolated-VLAN policy rules.
+# Older releases wrote priority 6500, below GL kmwan's "fwmark 0x8000/0xf000 ->
+# main" rule at 6000, so VLAN traffic leaked out the WAN. Only existing
+# network.rt_unifi_v<vid> sections are touched; vlan_wan, wgclient1, br-lan,
+# sta1 and every other section are left untouched.
+_rt_changed=0
+for _s in $({ uci show network 2>/dev/null || true; } | sed -n 's/^network\.\(rt_unifi_v[0-9][0-9]*\)=.*/\1/p'); do
+    _vid=${_s#rt_unifi_v}
+    _cur=$(uci -q get "network.$_s.priority" || true)
+    _need_prio=0
+    case "$_cur" in
+        ''|0*|*[!0-9]*) _need_prio=1 ;;
+        *)
+            if [ "$_cur" -le 800 ] || [ "$_cur" -ge 6000 ]; then
+                _need_prio=1
+            fi
+            ;;
+    esac
+    if [ "$_need_prio" = "1" ]; then
+        uci set "network.$_s.priority=5500"
+        _rt_changed=1
+    fi
+    _cin=$(uci -q get "network.$_s.in" || true)
+    if [ "$_cin" != "unifi_v$_vid" ]; then
+        uci set "network.$_s.in=unifi_v$_vid"
+        _rt_changed=1
+    fi
+done
+if [ "$_rt_changed" = "1" ]; then
+    uci commit network
+    /etc/init.d/network reload || { echo NETWORK_RELOAD_FAILED; exit 35; }
+    echo RT_RULES_MIGRATED
+else
+    echo RT_RULES_OK
+fi
+
+# Idempotent, strictly bounded defense-in-depth rule blocking inter-VLAN
+# 192.168.0.0/16 traffic for existing network.unifi_v<vid> interfaces.
+_fw_changed=0
+for _if in $({ uci show network 2>/dev/null || true; } | sed -n 's/^network\.\(unifi_v[0-9][0-9]*\)=interface$/\1/p'); do
+    _r="rule_${_if}_blk_priv"
+    _need_fw=0
+    if [ "$(uci -q get "firewall.$_r" || true)" != "rule" ] \
+        || [ "$(uci -q get "firewall.$_r.name" || true)" != "Block-$_if-Private192" ] \
+        || [ "$(uci -q get "firewall.$_r.src" || true)" != "$_if" ] \
+        || [ "$(uci -q get "firewall.$_r.dest" || true)" != "*" ] \
+        || [ "$(uci -q get "firewall.$_r.dest_ip" || true)" != "192.168.0.0/16" ] \
+        || [ "$(uci -q get "firewall.$_r.proto" || true)" != "all" ] \
+        || [ "$(uci -q get "firewall.$_r.target" || true)" != "REJECT" ]; then
+        _need_fw=1
+    fi
+    if [ "$_need_fw" = "1" ]; then
+        uci set "firewall.$_r=rule"
+        uci set "firewall.$_r.name=Block-$_if-Private192"
+        uci set "firewall.$_r.src=$_if"
+        uci set "firewall.$_r.dest=*"
+        uci set "firewall.$_r.dest_ip=192.168.0.0/16"
+        uci set "firewall.$_r.proto=all"
+        uci set "firewall.$_r.target=REJECT"
+        _fw_changed=1
+    fi
+done
+if [ "$_fw_changed" = "1" ]; then
+    uci commit firewall
+    /etc/init.d/firewall reload || { echo FIREWALL_RELOAD_FAILED; exit 36; }
+    echo FW_PRIV_MIGRATED
+else
+    echo FW_PRIV_OK
+fi
+'@)
+
+    [void]$sb.AppendLine(@'
+chmod 755 /etc/init.d/opal-unifi /etc/hotplug.d/iface/99-opal-unifi
+rm -f /tmp/luci-indexcache /tmp/luci-modulecache/* 2>/dev/null || true
+/etc/init.d/opal-unifi enable
+/etc/init.d/opal-unifi start
+sleep 4
+PID=$(pgrep -f '/usr/lib/opal-unifi/opal_run.lua' || true)
+test -n "$PID" || { echo SERVICE_NOT_RUNNING; exit 32; }
+echo "SERVICE_PID=$PID"
+echo "ENABLED=$(ls /etc/rc.d/S99opal-unifi 2>/dev/null || echo missing)"
+echo "LUCI_INSTALLED=$(test -f /usr/lib/lua/luci/controller/opal_unifi.lua && echo yes || echo no)"
+echo "HOTPLUG_INSTALLED=$(test -x /etc/hotplug.d/iface/99-opal-unifi && echo yes || echo no)"
+check_router || exit 31
+echo AFTER_OK
+'@)
+}
+elseif ($Mode -eq 'Status') {
+    [void]$sb.AppendLine(@'
+echo "PID=$(pgrep -f '/usr/lib/opal-unifi/opal_run.lua' || echo stopped)"
+echo "ENABLED=$(ls /etc/rc.d/S99opal-unifi 2>/dev/null || echo disabled)"
+echo "UCI_ENABLED=$(uci -q get opal_unifi.main.enabled || echo unset)"
+echo "PROFILE=$(uci -q get opal_unifi.main.profile || echo unset)"
+echo "STATE_FILE=$(test -f /etc/opal-unifi/state.json && echo present || echo absent)"
+logread | grep -E 'TICK=|WAIT_ROUTE=|STATE_|opal-unifi' | tail -n 15 || true
+'@)
+}
+elseif ($Mode -eq 'Logs') {
+    [void]$sb.AppendLine("logread | grep -E 'TICK=|WAIT_ROUTE=|STATE_|opal-unifi' | tail -n 40 || true")
+}
+elseif ($Mode -eq 'Restart') {
+    [void]$sb.AppendLine(@'
+/etc/init.d/opal-unifi restart
+sleep 3
+echo "PID=$(pgrep -f '/usr/lib/opal-unifi/opal_run.lua' || echo stopped)"
+'@)
+}
+elseif ($Mode -eq 'Uninstall') {
+    [void]$sb.AppendLine(@'
+check_router || exit 30
+echo BEFORE_OK
+if [ -x /etc/init.d/opal-unifi ]; then
+    /etc/init.d/opal-unifi stop || true
+    /etc/init.d/opal-unifi disable || true
+fi
+if [ -f /etc/opal-unifi/preinstall-uci/vlan_lan_ports ]; then
+    ORIG_LAN_PORTS=$(cat /etc/opal-unifi/preinstall-uci/vlan_lan_ports)
+    test -n "$ORIG_LAN_PORTS" || { echo INVALID_SAVED_LAN_PORTS; exit 34; }
+    uci set "network.vlan_lan.ports=$ORIG_LAN_PORTS" || true
+else
+    uci set network.vlan_lan.ports='1 2 5t' || true
+fi
+for sec in default_radio0 default_radio1; do
+    if [ -f "/etc/opal-unifi/preinstall-uci/$sec.uci" ]; then
+        uci -q delete "wireless.$sec.key" || true
+        while IFS= read -r line; do
+            case "$line" in
+                wireless."$sec".*=*)
+                    k=${line%%=*}
+                    v=${line#*=}
+                    v=$(printf '%s' "$v" | sed "s/^'//; s/'$//")
+                    uci set "$k=$v" || true
+                    ;;
+            esac
+        done < "/etc/opal-unifi/preinstall-uci/$sec.uci"
+    fi
+done
+# Delete every matching UCI section idempotently. Under set -eu a failing
+# "uci show" or a delete on an already-absent section must not abort the
+# uninstall halfway: a missing package, a missing section and a failed
+# delete are all tolerated and the cleanup continues.
+cleanup_uci_sections() {
+    _pkg=$1
+    _pat=$2
+    for _s in $({ uci show "$_pkg" 2>/dev/null || true; } | sed -n "$_pat"); do
+        uci -q delete "$_pkg.$_s" || true
+    done
+}
+cleanup_uci_sections network 's/^network\.\(sw_unifi_v[0-9][0-9]*\|unifi_v[0-9][0-9]*\|rt_unifi_v[0-9][0-9]*\)=.*/\1/p'
+cleanup_uci_sections dhcp 's/^dhcp\.\(unifi_v[0-9][0-9]*\)=.*/\1/p'
+cleanup_uci_sections firewall 's/^firewall\.\([a-z_]*unifi_v[0-9][0-9]*[a-z_]*\)=.*/\1/p'
+cleanup_uci_sections wireless 's/^wireless\.\(unifi_v[0-9][0-9]*_r[01]\)=.*/\1/p; s/^wireless\.\(unifi_v[0-9][0-9]*_r[01]_[0-9][0-9]*\)=.*/\1/p'
+# Commits and reloads are best-effort: their failure must not stop the
+# remaining cleanup or the final hard checks below.
+uci commit network || true
+uci commit dhcp || true
+uci commit firewall || true
+uci commit wireless || true
+/etc/init.d/network reload || true
+/etc/init.d/dnsmasq reload || true
+/etc/init.d/firewall reload || true
+wifi reload || true
+rm -rf /etc/init.d/opal-unifi /etc/hotplug.d/iface/99-opal-unifi /usr/lib/opal-unifi /etc/opal-unifi /etc/config/opal_unifi /tmp/opal-unifi-status.json /usr/lib/lua/luci/controller/opal_unifi.lua /usr/lib/lua/luci/model/cbi/opal_unifi.lua /usr/lib/lua/luci/view/opal_unifi /tmp/luci-indexcache /tmp/luci-modulecache/*
+sleep 1
+PID=$(pgrep -f '/usr/lib/opal-unifi/opal_run.lua' || true)
+test -z "$PID" || { echo STILL_RUNNING; exit 33; }
+echo UNINSTALLED_OK
+check_router || exit 31
+echo AFTER_OK
+'@)
+}
+
+$script = $sb.ToString().Replace("`r", "")
+$out = $script | ssh.exe @sshOpts ("root@" + $opalLanIp) "tr -d '\015' | sh -s"
+$code = $LASTEXITCODE
+$out
+if ($code -ne 0 -or $out -notcontains 'OPAL_LAN_OK') { throw "SSH $Mode failed ($code)" }

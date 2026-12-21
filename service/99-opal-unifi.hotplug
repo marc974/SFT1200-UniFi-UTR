@@ -1,0 +1,17 @@
+#!/bin/sh
+# Auto-reconnect WireGuard travel tunnel when WAN / repeater / tethering comes up.
+[ "$ACTION" = "ifup" ] || exit 0
+
+case "$INTERFACE" in
+	wan|wwan|tethering|modem*)
+		wg_iface="$(uci -q get opal_unifi.main.wg_iface || echo wgclient1)"
+		wg_disabled="$(uci -q get network."$wg_iface".disabled || echo 1)"
+		[ "$wg_disabled" = "0" ] || exit 0
+		(
+			sleep 2
+			if ! wg show "$wg_iface" >/dev/null 2>&1; then
+				ifup "$wg_iface" >/dev/null 2>&1 || true
+			fi
+		) &
+		;;
+esac
