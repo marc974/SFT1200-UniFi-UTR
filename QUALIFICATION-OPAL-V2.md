@@ -74,7 +74,7 @@ Aucune modification ne doit être appliquée tant que la sauvegarde n'est pas ar
    ```powershell
    .\Install-OpalService.ps1 -Mode Status
    ```
-   Note : lors de `-Mode Install`, le script enregistre automatiquement un instantané pré-installation dans `/etc/opal-unifi/preinstall-uci/` (`manifest`, `vlan_lan_ports`, `default_radio0.uci`, `default_radio1.uci`, dossier `0700`, fichiers `0600`) s'il n'existe pas déjà.
+   Note : lors de `-Mode Install`, le script enregistre automatiquement un instantané pré-installation scellé dans `/etc/opal-unifi/preinstall-uci/` (`manifest` avec empreintes `md5:bytes` + sentinelle `manifest_complete=1`, `vlan_lan_ports`, `default_radio0.uci`, `default_radio1.uci`, dossier `0700`, fichiers `0600`) s'il n'existe pas déjà.
 
 ---
 
@@ -157,8 +157,8 @@ Simuler une panne réversible du tunnel WireGuard (sans modifier durablement `wg
    ```powershell
    .\Install-OpalService.ps1 -Mode Uninstall
    ```
-   Critère **GO** (issue 1 sur 3, strictement exclusive) : présence de `OPAL_LAN_OK`, `BEFORE_OK`, `AFTER_OK`, `PREINSTALL_SNAPSHOT_REMOVED`, `UNINSTALLED_OK`, code retour `0` (exige un `preinstall-uci/manifest` valide et toutes les preuves vérifiées).
-   - **Issue 2 — Désinstallation partielle (`exit 34`)** : `AFTER_OK` + `UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED` (**sans** `UNINSTALLED_OK`), renvoyée dès qu'un instantané ou le manifeste est absent/incomplet, qu'un repli est utilisé ou qu'une vérification UCI échoue ; PowerShell lève une erreur explicite et `/etc/opal-unifi/preinstall-uci` est conservé → vérifier UCI manuellement ou appliquer la section 4.2.
+   Critère **GO** (issue 1 sur 3, strictement exclusive) : présence de `OPAL_LAN_OK`, `BEFORE_OK`, `AFTER_OK`, `PREINSTALL_SNAPSHOT_REMOVED`, `UNINSTALLED_OK`, code retour `0` (exige un `preinstall-uci/manifest` scellé `manifest_complete=1`, empreintes `md5:bytes` intactes et toutes les preuves vérifiées avant toute suppression d'option Wi-Fi).
+   - **Issue 2 — Désinstallation partielle (`exit 34`)** : `AFTER_OK` + `UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED` (**sans** `UNINSTALLED_OK`), renvoyée dès qu'un instantané ou le manifeste est absent, tronqué ou altéré, qu'un repli est utilisé ou qu'une vérification UCI échoue (le chiffrement Wi-Fi existant est laissé intact) ; PowerShell lève une erreur explicite et `/etc/opal-unifi/preinstall-uci` est conservé → vérifier UCI manuellement ou appliquer la section 4.2.
    - **Issue 3 — Échec (`exit 30` / `31` / `33`)** : `check_router` en échec (`exit 30` avant ou `UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED` `exit 31` après) ou processus encore actif (`STILL_RUNNING` + `UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED` `exit 33`) → appliquer immédiatement la section 4.2.
 2. Vérifications post-désinstallation obligatoires :
    - **Processus et fichiers** : `pgrep -f '/usr/lib/opal-unifi/opal_run.lua'` vide ; `/usr/lib/opal-unifi`, `/etc/config/opal_unifi`, `/etc/init.d/opal-unifi`, `/etc/hotplug.d/iface/99-opal-unifi` et les fichiers LuCI `opal_unifi` supprimés (`/etc/opal-unifi` supprimé uniquement si `PREINSTALL_SNAPSHOT_REMOVED`).
