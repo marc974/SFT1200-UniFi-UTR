@@ -1,4 +1,5 @@
 """Offline tests for crypto_pure.lua and agent.lua (no network, no controller)."""
+import ast
 import json
 import os
 from pathlib import Path
@@ -1450,6 +1451,23 @@ class TestInstallScriptStatic(unittest.TestCase):
             return "/" + s[0].lower() + s[2:]
         return s
 
+    def _write_lf(self, path, text):
+        with open(path, "w", encoding="utf8", newline="\n") as fh:
+            fh.write(text)
+
+    def test_python_39_compatibility_ast(self):
+        for py_name in ("test_agent.py", "verify_backup.py"):
+            with self.subTest(file=py_name):
+                src = (ROOT / py_name).read_text(encoding="utf8")
+                tree = ast.parse(src, filename=py_name, feature_version=(3, 9))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Call):
+                        kw_names = {kw.arg for kw in node.keywords if kw.arg}
+                        if isinstance(node.func, ast.Attribute) and node.func.attr == "write_text":
+                            self.assertNotIn("newline", kw_names, f"{py_name}:{node.lineno} uses Python 3.10+ write_text(newline=...)")
+                        if isinstance(node.func, ast.Name) and node.func.id == "zip":
+                            self.assertNotIn("strict", kw_names, f"{py_name}:{node.lineno} uses Python 3.10+ zip(strict=...)")
+
     def test_opal_access_exact_awk_matching_offline(self):
         bash = self._bash()
         if not bash:
@@ -1547,7 +1565,19 @@ class TestInstallScriptStatic(unittest.TestCase):
         blocks = re.findall(r"@'\r?\n(.*?)\r?\n'@", src, re.S)
         uninst_blk = next(b for b in blocks if "UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED" in b)
 
-        def run_sim(*, fail_uci_show=False, keep_leftover=False, mismatch_ports=False, fail_after_router=False):
+        def run_sim(
+            *,
+            fail_uci_show=False,
+            keep_leftover=False,
+            mismatch_ports=False,
+            fail_after_router=False,
+            include_manifest=True,
+            include_vlan_ports=True,
+            include_radio0=True,
+            include_radio1=True,
+            non_scalar_list=False,
+            keep_managed_isolate=False,
+        ):
             with tempfile.TemporaryDirectory() as td:
                 td_p = Path(td)
                 root = self._msys_path(td_p)
@@ -1556,31 +1586,53 @@ class TestInstallScriptStatic(unittest.TestCase):
                             "usr/lib/lua/luci/model/cbi", "usr/lib/lua/luci/view/opal_unifi",
                             "tmp/luci-modulecache", "bin"):
                     (td_p / rel).mkdir(parents=True, exist_ok=True)
-                (td_p / "etc/opal-unifi/preinstall-uci/vlan_lan_ports").write_text("1 2 5t\n", encoding="utf8", newline="\n")
-                (td_p / "etc/opal-unifi/preinstall-uci/default_radio0.uci").write_text(
-                    "wireless.default_radio0=wifi-iface\nwireless.default_radio0.ssid='Opal-2G'\nwireless.default_radio0.encryption='psk2'\n",
-                    encoding="utf8", newline="\n",
-                )
-                (td_p / "etc/opal-unifi/state.json").write_text("{}\n", encoding="utf8", newline="\n")
+                if include_manifest:
+                    self._write_lf(
+                        td_p / "etc/opal-unifi/preinstall-uci/manifest",
+                        "vlan_lan_ports=present\ndefault_radio0=present\ndefault_radio1=present\n",
+                    )
+                if include_vlan_ports:
+                    self._write_lf(td_p / "etc/opal-unifi/preinstall-uci/vlan_lan_ports", "1 2 5t\n")
+                if include_radio0:
+                    r0_lines = [
+                        "wireless.default_radio0=wifi-iface",
+                        "wireless.default_radio0.ssid='Opal'\\''s 2G'",
+                        "wireless.default_radio0.encryption='psk2'",
+                    ]
+                    if non_scalar_list:
+                        r0_lines.append("wireless.default_radio0.maclist='aa:bb' 'cc:dd'")
+                    self._write_lf(
+                        td_p / "etc/opal-unifi/preinstall-uci/default_radio0.uci",
+                        "\n".join(r0_lines) + "\n",
+                    )
+                if include_radio1:
+                    self._write_lf(
+                        td_p / "etc/opal-unifi/preinstall-uci/default_radio1.uci",
+                        "wireless.default_radio1=wifi-iface\nwireless.default_radio1.ssid='Opal-5G'\nwireless.default_radio1.encryption='psk2'\n",
+                    )
+                self._write_lf(td_p / "etc/opal-unifi/state.json", "{}\n")
                 for svc in ("opal-unifi", "network", "dnsmasq", "firewall"):
                     p = td_p / "etc/init.d" / svc
-                    p.write_text("#!/bin/sh\nexit 0\n", encoding="utf8", newline="\n")
+                    self._write_lf(p, "#!/bin/sh\nexit 0\n")
                     os.chmod(p, 0o755)
 
                 uci_db = td_p / "uci_db.txt"
-                uci_db.write_text(
+                self._write_lf(
+                    uci_db,
                     "\n".join([
-                        "network.vlan_lan.ports='1 5t'",
+                        "network.vlan_lan.ports=1 5t",
                         "network.unifi_v2=interface",
-                        "wireless.default_radio0.ssid='UniFi-Home'",
-                        "wireless.default_radio0.encryption='psk2'",
-                        "wireless.default_radio0.isolate='1'",
+                        "wireless.default_radio0.ssid=UniFi-Home",
+                        "wireless.default_radio0.encryption=psk2",
+                        "wireless.default_radio0.isolate=1",
+                        "wireless.default_radio1.ssid=UniFi-Home",
+                        "wireless.default_radio1.encryption=psk2",
                     ]) + "\n",
-                    encoding="utf8", newline="\n",
                 )
 
                 uci_stub = td_p / "bin/uci"
-                uci_stub.write_text(
+                self._write_lf(
+                    uci_stub,
                     "#!/bin/sh\n"
                     f"DB='{root}/uci_db.txt'\n"
                     'if [ "$1" = "-q" ]; then shift; fi\n'
@@ -1595,26 +1647,25 @@ class TestInstallScriptStatic(unittest.TestCase):
                     f'    if [ "{1 if mismatch_ports else 0}" = "1" ] && [ "$1" = "network.vlan_lan.ports" ]; then echo "1 5t"; exit 0; fi\n'
                     '    line=$(grep "^$1=" "$DB" 2>/dev/null | tail -n 1 || true)\n'
                     '    [ -n "$line" ] || exit 1\n'
-                    '    val=${line#*=}\n'
-                    '    printf "%s\\n" "$val" | sed "s/^\'//; s/\'$//"\n'
+                    '    printf "%s\\n" "${line#*=}"\n'
                     '    exit 0\n'
                     '    ;;\n'
                     '  set)\n'
                     '    k=${1%%=*}; v=${1#*=}\n'
                     '    grep -v "^$k=" "$DB" > "$DB.tmp" 2>/dev/null || true\n'
-                    '    printf "%s=\'%s\'\\n" "$k" "$v" >> "$DB.tmp"\n'
+                    '    printf "%s=%s\\n" "$k" "$v" >> "$DB.tmp"\n'
                     '    mv "$DB.tmp" "$DB"\n'
                     '    exit 0\n'
                     '    ;;\n'
                     '  delete)\n'
                     f'    if [ "{1 if keep_leftover else 0}" = "1" ] && [ "$1" = "network.unifi_v2" ]; then exit 0; fi\n'
+                    f'    if [ "{1 if keep_managed_isolate else 0}" = "1" ] && [ "$1" = "wireless.default_radio0.isolate" ]; then exit 0; fi\n'
                     '    grep -v "^$1=" "$DB" > "$DB.tmp" 2>/dev/null || true\n'
                     '    mv "$DB.tmp" "$DB"\n'
                     '    exit 0\n'
                     '    ;;\n'
                     '  commit) exit 0 ;;\n'
                     'esac\n',
-                    encoding="utf8", newline="\n",
                 )
                 for name, body in (
                     ("pgrep", "#!/bin/sh\nexit 1\n"),
@@ -1622,7 +1673,7 @@ class TestInstallScriptStatic(unittest.TestCase):
                     ("sleep", "#!/bin/sh\nexit 0\n"),
                 ):
                     p = td_p / "bin" / name
-                    p.write_text(body, encoding="utf8", newline="\n")
+                    self._write_lf(p, body)
                     os.chmod(p, 0o755)
                 os.chmod(uci_stub, 0o755)
 
@@ -1650,10 +1701,11 @@ class TestInstallScriptStatic(unittest.TestCase):
                     proc.stderr,
                     (td_p / "etc/opal-unifi/preinstall-uci").exists(),
                     (td_p / "etc/opal-unifi/state.json").exists(),
+                    uci_db.read_text(encoding="utf8"),
                 )
 
-        # 1. Clean complete uninstall -> exit 0, PREINSTALL_SNAPSHOT_REMOVED, UNINSTALLED_OK, snapshot removed.
-        rc, out, err, snap_exists, state_exists = run_sim()
+        # 1. Clean complete uninstall (valid manifest + 3 snapshots + escaped apostrophe + isolate cleared) -> exit 0.
+        rc, out, err, snap_exists, state_exists, db_final = run_sim()
         self.assertEqual(rc, 0, out + err)
         self.assertIn("AFTER_OK", out)
         self.assertIn("PREINSTALL_SNAPSHOT_REMOVED", out)
@@ -1661,15 +1713,24 @@ class TestInstallScriptStatic(unittest.TestCase):
         self.assertNotIn("UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED", out)
         self.assertFalse(snap_exists)
         self.assertFalse(state_exists)
+        self.assertIn("wireless.default_radio0.ssid=Opal's 2G\n", db_final)
+        self.assertNotIn("wireless.default_radio0.isolate=", db_final)
 
-        # 2. Partial uninstall on (a) uci show failure, (b) UCI leftover, (c) restored value mismatch.
-        for label, kw in (
+        # 2. Partial uninstall (exit 34 + UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED, NO UNINSTALLED_OK).
+        partial_cases = (
+            ("missing_radio0_snapshot", {"include_radio0": False}),
+            ("all_snapshots_missing", {"include_manifest": False, "include_vlan_ports": False, "include_radio0": False, "include_radio1": False}),
+            ("missing_vlan_lan_ports", {"include_vlan_ports": False}),
+            ("missing_manifest", {"include_manifest": False}),
+            ("non_scalar_uci_list", {"non_scalar_list": True}),
+            ("lingering_managed_option", {"keep_managed_isolate": True}),
             ("uci_show_error", {"fail_uci_show": True}),
             ("uci_leftover", {"keep_leftover": True}),
             ("snapshot_mismatch", {"mismatch_ports": True}),
-        ):
+        )
+        for label, kw in partial_cases:
             with self.subTest(partial_case=label):
-                rc, out, err, snap_exists, state_exists = run_sim(**kw)
+                rc, out, err, snap_exists, state_exists, _ = run_sim(**kw)
                 self.assertEqual(rc, 34, out + err)
                 self.assertIn("AFTER_OK", out)
                 self.assertIn("UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED", out)
@@ -1679,7 +1740,7 @@ class TestInstallScriptStatic(unittest.TestCase):
                 self.assertFalse(state_exists)
 
         # 3. Hard failure (check_router after fails) -> exit 31, UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED.
-        rc, out, err, snap_exists, _ = run_sim(fail_after_router=True)
+        rc, out, err, snap_exists, _, _ = run_sim(fail_after_router=True)
         self.assertEqual(rc, 31, out + err)
         self.assertIn("UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED", out)
         self.assertNotIn("UNINSTALLED_OK", out)
@@ -1706,7 +1767,7 @@ class TestInstallScriptStatic(unittest.TestCase):
             with self.subTest(case=label):
                 with tempfile.TemporaryDirectory() as td:
                     ip_stub = Path(td) / "ip"
-                    ip_stub.write_text(f"#!/bin/sh\nprintf '%s' {json.dumps(ip_out)}\n", encoding="utf8", newline="\n")
+                    self._write_lf(ip_stub, f"#!/bin/sh\nprintf '%s' {json.dumps(ip_out)}\n")
                     os.chmod(ip_stub, 0o755)
                     script = f'set -eu\nexport PATH="{self._msys_path(td)}:$PATH"\n{fn_def}\ncheck_table1001_blackhole\n'
                     proc = subprocess.run([bash, "-s"], input=script, capture_output=True, text=True)

@@ -160,7 +160,7 @@ python -B -c "import sys; from pathlib import Path; sys.path.insert(0, '.deps');
 
 Expected outputs:
 - `Preflight.ps1 -SelfTest` → `OK - 9 tests locaux, aucun acces reseau.`
-- `test_agent.py -v` → `Ran 48 tests ... OK` (0 skipped when Node.js, Git Bash, and PowerShell are installed)
+- `test_agent.py -v` → `Ran 49 tests ... OK` (0 skipped when Node.js, Git Bash, and PowerShell are installed)
 - `test_travel.lua` → `OK - 42 passive travel cases, Lua 5.1`
 
 ### 7. Install Dedicated SSH Key & Deploy the Agent
@@ -188,9 +188,9 @@ Expected outputs:
 ```powershell
 .\Install-OpalService.ps1 -Mode Uninstall
 ```
-`-Mode Uninstall` stops the agent, removes all service/code/LuCI files and `unifi_v*` / `sw_unifi_v*` / `rt_unifi_v*` UCI sections, replays `/etc/opal-unifi/preinstall-uci`, and verifies post-commit UCI values with three strictly mutually exclusive outcomes:
-1. **Complete verified uninstall** (`AFTER_OK`, `PREINSTALL_SNAPSHOT_REMOVED`, `UNINSTALLED_OK`, exit `0`): `/etc/opal-unifi` is removed.
-2. **Partial uninstall** (`AFTER_OK`, `UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED`, **no** `UNINSTALLED_OK`, exit `34`): PowerShell throws an explicit error and preserves `/etc/opal-unifi/preinstall-uci` for manual inspection or rollback.
+`-Mode Uninstall` stops the agent, removes all service/code/LuCI files and `unifi_v*` / `sw_unifi_v*` / `rt_unifi_v*` UCI sections, replays `/etc/opal-unifi/preinstall-uci` against its `/etc/opal-unifi/preinstall-uci/manifest` (`present` / `absent` / `error`), and verifies post-commit UCI values with three strictly mutually exclusive outcomes:
+1. **Complete verified uninstall** (`AFTER_OK`, `PREINSTALL_SNAPSHOT_REMOVED`, `UNINSTALLED_OK`, exit `0`): requires a valid `preinstall-uci/manifest` and every captured snapshot verified cleanly; `/etc/opal-unifi` is removed.
+2. **Partial uninstall** (`AFTER_OK`, `UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED`, **no** `UNINSTALLED_OK`, exit `34`): returned whenever the manifest or any snapshot is missing/incomplete, a fallback value is used, or any UCI verification fails; PowerShell throws an explicit error and preserves `/etc/opal-unifi/preinstall-uci` for manual inspection or rollback.
 3. **Failure requiring manual restore** (`exit 30` before, `STILL_RUNNING` + `UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED` `exit 33`, or `UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED` `exit 31`).
 
 Always run the post-uninstall checks in [QUALIFICATION-OPAL-V2.md](QUALIFICATION-OPAL-V2.md); your verified LuCI backup archive remains the authoritative rollback reference. Then remove the device in UniFi Network (*UniFi Devices → Remove*), and optionally revoke the dedicated SSH key with `.\Opal-Access.ps1 -Mode Remove`.

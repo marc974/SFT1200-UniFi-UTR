@@ -21,7 +21,7 @@ python -B -c "import sys; from pathlib import Path; sys.path.insert(0, '.deps');
 
 Critère **GO** :
 - `Preflight.ps1 -SelfTest` affiche `OK - 9 tests locaux, aucun acces reseau.`
-- `test_agent.py` passe **100 %** (`Ran 48 tests ... OK`, 0 skipped : cryptographie AES-128-CBC/GCM, filtres garde-fous, `wifi_sync`, `port_sync`, rendu ES5 LuCI dans Node.js, validation syntaxique PowerShell/`bash -n`, validateurs et simulations hors ligne d'`Install-OpalService.ps1` et `Opal-Access.ps1`, validité JSON d'`opal.local.json.example`).
+- `test_agent.py` passe **100 %** (`Ran 49 tests ... OK`, 0 skipped : cryptographie AES-128-CBC/GCM, filtres garde-fous, `wifi_sync`, `port_sync`, rendu ES5 LuCI dans Node.js, validation syntaxique PowerShell/`bash -n`, compatibilité AST Python 3.9, validateurs et simulations hors ligne d'`Install-OpalService.ps1` et `Opal-Access.ps1`, validité JSON d'`opal.local.json.example`).
 - `test_travel.lua` affiche `OK - 42 passive travel cases, Lua 5.1`.
 
 ### 1.2 Accès filaire LAN de secours et pré-vérification réseau
@@ -74,7 +74,7 @@ Aucune modification ne doit être appliquée tant que la sauvegarde n'est pas ar
    ```powershell
    .\Install-OpalService.ps1 -Mode Status
    ```
-   Note : lors de `-Mode Install`, le script enregistre automatiquement un instantané pré-installation dans `/etc/opal-unifi/preinstall-uci/` (`vlan_lan_ports`, `default_radio0.uci`, `default_radio1.uci`, dossier `0700`, fichiers `0600`) s'il n'existe pas déjà.
+   Note : lors de `-Mode Install`, le script enregistre automatiquement un instantané pré-installation dans `/etc/opal-unifi/preinstall-uci/` (`manifest`, `vlan_lan_ports`, `default_radio0.uci`, `default_radio1.uci`, dossier `0700`, fichiers `0600`) s'il n'existe pas déjà.
 
 ---
 
@@ -157,8 +157,8 @@ Simuler une panne réversible du tunnel WireGuard (sans modifier durablement `wg
    ```powershell
    .\Install-OpalService.ps1 -Mode Uninstall
    ```
-   Critère **GO** (issue 1 sur 3, strictement exclusive) : présence de `OPAL_LAN_OK`, `BEFORE_OK`, `AFTER_OK`, `PREINSTALL_SNAPSHOT_REMOVED`, `UNINSTALLED_OK`, code retour `0`.
-   - **Issue 2 — Désinstallation partielle (`exit 34`)** : `AFTER_OK` + `UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED` (**sans** `UNINSTALLED_OK`), PowerShell lève une erreur explicite et `/etc/opal-unifi/preinstall-uci` est conservé → vérifier UCI manuellement ou appliquer la section 4.2.
+   Critère **GO** (issue 1 sur 3, strictement exclusive) : présence de `OPAL_LAN_OK`, `BEFORE_OK`, `AFTER_OK`, `PREINSTALL_SNAPSHOT_REMOVED`, `UNINSTALLED_OK`, code retour `0` (exige un `preinstall-uci/manifest` valide et toutes les preuves vérifiées).
+   - **Issue 2 — Désinstallation partielle (`exit 34`)** : `AFTER_OK` + `UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED` (**sans** `UNINSTALLED_OK`), renvoyée dès qu'un instantané ou le manifeste est absent/incomplet, qu'un repli est utilisé ou qu'une vérification UCI échoue ; PowerShell lève une erreur explicite et `/etc/opal-unifi/preinstall-uci` est conservé → vérifier UCI manuellement ou appliquer la section 4.2.
    - **Issue 3 — Échec (`exit 30` / `31` / `33`)** : `check_router` en échec (`exit 30` avant ou `UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED` `exit 31` après) ou processus encore actif (`STILL_RUNNING` + `UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED` `exit 33`) → appliquer immédiatement la section 4.2.
 2. Vérifications post-désinstallation obligatoires :
    - **Processus et fichiers** : `pgrep -f '/usr/lib/opal-unifi/opal_run.lua'` vide ; `/usr/lib/opal-unifi`, `/etc/config/opal_unifi`, `/etc/init.d/opal-unifi`, `/etc/hotplug.d/iface/99-opal-unifi` et les fichiers LuCI `opal_unifi` supprimés (`/etc/opal-unifi` supprimé uniquement si `PREINSTALL_SNAPSHOT_REMOVED`).
