@@ -8,13 +8,13 @@ Turn a stock **GL.iNet Opal (GL-SFT1200)** (GL.iNet 4.8.3 / OpenWrt 18.06 — **
 
 ## Key Features
 
-- **Pure-Lua 5.1 UniFi Inform Agent**: speaks the binary `TNBU` inform protocol with pure-Lua **AES-128-CBC** (initial adoption) and automatic upgrade to **AES-128-GCM** (post-adoption), plus zlib decompression via `inflate.lua` (from openUF).
+- **Pure-Lua 5.1 UniFi Inform Agent**: speaks the binary `TNBU` inform protocol with pure-Lua **AES-128-CBC** (initial adoption) and automatic upgrade to **AES-128-GCM** (post-adoption), plus zlib decompression via `inflate.lua` (from [yesrab/openUF](https://github.com/yesrab/openUF)).
 - **Strict Guardrail Filter**: pins the controller `inform_url`, blocks authkey rotation and GCM downgrade, refuses destructive controller commands (`reboot`, `upgrade`, `setdefault`, `cmd:*`), and protects WAN/LAN/SSH/Dropbear/GL.iNet settings from untrusted `system_cfg` mutations.
-- **Automatic Home / Travel Failover (`auto` mode)**: detects whether the UniFi controller is reachable directly on the local WAN (`eth0.2`) or must traverse the WireGuard full-tunnel (`wgclient1`, routing table `1001`), backed by an `iface` hotplug hook and passive **Travel & WireGuard Diagnostics**.
-- **Wi-Fi SSID & Isolated VLAN Synchronization**: parses UniFi `system_cfg` SSIDs and VLANs onto the SiFlower radios (`default_radio0/1` + suffixed `unifi_v<vid>_r[01]*` VAPs) while preserving GL.iNet's `sta1` repeater. Isolated VLANs (`unifi_v*`) are policy-routed into WireGuard (`rt_unifi_v*` at priority `5500` with `in` interface matching, ahead of GL `kmwan`'s priority `6000` rule), fail-closed via `blackhole`, and isolated by firewall rules (`Block-unifi_v*-HomeLAN`, `Block-unifi_v*-OpalLAN`, `Block-unifi_v*-Private192`).
+- **Automatic Home / Travel Failover (`auto` mode)**: `opal_run.lua` detects whether the UniFi controller is reachable directly on the local WAN (`eth0.2` / main routing table) or must traverse the WireGuard full-tunnel (`wgclient1`, routing table `1001`), backed by an `iface` hotplug hook and passive **Travel & WireGuard Diagnostics**. Note that this automatic `LAN <-> wgclient1` failover applies to the **agent's own controller transport**; isolated VLAN client traffic (`rt_unifi_v*`) remains pinned to table `1001`.
+- **Wi-Fi SSID & Isolated VLAN Synchronization**: parses UniFi `system_cfg` SSIDs and VLANs onto the SiFlower radios (`default_radio0/1` + suffixed `unifi_v<vid>_r[01]*` VAPs) while preserving GL.iNet's `sta1` repeater. Isolated VLANs (`unifi_v*`) are policy-routed into WireGuard (`rt_unifi_v*` at priority `5500` with `in` interface matching, ahead of GL `kmwan`'s priority `6000` rule), rely on GL.iNet table `1001`'s `blackhole default proto static metric 254` for fail-closed behavior (with `fwd_*_wan` present as a fallback only if WireGuard is disabled), and are isolated by firewall rules (`Block-unifi_v*-HomeLAN`, `Block-unifi_v*-OpalLAN`, `Block-unifi_v*-Private192`).
 - **Hardware 802.1Q Switch Port Synchronization (`switch0`)**: maps UniFi Port Manager native and tagged VLANs onto `LAN 1` (`swport 1`) and `LAN 2` (`swport 2`) on `sfax8_eswitch`, with **VLAN 1 native anti-lockout** (refuses any plan removing untagged VLAN 1 from both LAN ports) and automatic **VLAN 2 → 102 hardware remapping** to preserve `vlan_wan` (`swport 0` / `eth0.2`).
 - **LuCI Dashboard (`Services → UniFi UTR`)**: live status badges (`Healthy` / `Stale` / `WG Down` / `WG Unverified` / `VPN Down`), adoption/GCM state, active route, *Travel & WireGuard Diagnostics*, VAP and wired/wireless client counters, redacted logs, and Start/Stop/Restart controls.
-- **Clean, Reversible Uninstall**: `Install-OpalService.ps1 -Mode Uninstall` stops and removes all agent, hotplug, and LuCI files, cleans up `unifi_v*` / `sw_unifi_v*` UCI sections, and restores the automatic `preinstall-uci` snapshot (`vlan_lan.ports`, `default_radio0`, `default_radio1`).
+- **Best-Effort Reversible Uninstall**: `Install-OpalService.ps1 -Mode Uninstall` stops and removes all agent, hotplug, and LuCI files, cleans up `unifi_v*` / `sw_unifi_v*` / `rt_unifi_v*` UCI sections, and performs a **best-effort** restoration of the automatic `preinstall-uci` snapshot (`vlan_lan.ports`, `default_radio0`, `default_radio1`), preserving `/etc/opal-unifi/preinstall-uci` if any warning or leftover section is detected. Mandatory post-uninstall checks apply, and the full LuCI backup archive remains the authoritative rollback reference.
 
 ---
 
@@ -57,16 +57,20 @@ flowchart LR
 
 ### 1. Prerequisites
 - **GL.iNet Opal (GL-SFT1200)** running stock GL.iNet 4.8.3 / OpenWrt 18.06 in router mode (`br-lan` on `192.168.8.1/24`, `vlan_wan` on `eth0.2`).
-- **WireGuard client (`wgclient1`)** configured in the GL.iNet UI pointing to your UniFi gateway's WireGuard server (full-tunnel `0.0.0.0/0`, `PersistentKeepalive = 25`), plus a firewall rule on your UniFi gateway allowing the WireGuard subnet to reach TCP `8080` on the controller.
-- **Windows workstation** connected directly via Ethernet to an Opal LAN port (`192.168.8.0/24`), with OpenSSH (`ssh.exe`, `ssh-keygen.exe`), PowerShell 5.1/7, and Python 3.
+- **Pre-existing UniFi gateway WireGuard server & firewall rule**: to keep the UniFi side completely unmodified during deployment, your UniFi gateway must **already** have its WireGuard server active (e.g., UDP `51820`) and a firewall rule allowing the WireGuard subnet to reach TCP `8080` (`/inform`) on the controller.
+- **WireGuard client (`wgclient1`)** configured in the GL.iNet UI pointing to your UniFi gateway's WireGuard server (full-tunnel `0.0.0.0/0`, `PersistentKeepalive = 25`), relying on GL.iNet table `1001` (`blackhole default proto static metric 254`).
+- **Windows workstation** connected directly via Ethernet to an Opal LAN port (`192.168.8.0/24`), with OpenSSH (`ssh.exe`, `ssh-keygen.exe`, `ssh-keyscan.exe`), PowerShell 5.1/7, and **Python >= 3.9** (uses `str.removeprefix()`).
 
 ### 2. Fetch the `inflate.lua` Dependency (openUF)
-Controller `setparam` replies are zlib-compressed. Place `inflate.lua` from [openUF](https://github.com/openUF/openUF) at:
+Controller `setparam` replies are zlib-compressed. Fetch `openuf/inflate.lua` from [yesrab/openUF](https://github.com/yesrab/openUF) pinned to commit `21505ccca65862301915c084b91b7e8078691d45` (git blob `37ae19d4f9df63e1ef343a34c9100189b7ede01b`):
 
-```text
-refs/openUF/openuf/inflate.lua
+```powershell
+New-Item -ItemType Directory -Force -Path .\refs\openUF\openuf | Out-Null
+Invoke-WebRequest `
+  -Uri "https://raw.githubusercontent.com/yesrab/openUF/21505ccca65862301915c084b91b7e8078691d45/openuf/inflate.lua" `
+  -OutFile ".\refs\openUF\openuf\inflate.lua"
 ```
-*(or directly at `inflate.lua` in the repository root; `refs/` is git-ignored).*
+*(`refs/` is git-ignored. `test_agent.py` requires the exact path `refs\openUF\openuf\inflate.lua`; the root `inflate.lua` fallback is supported by `Install-OpalService.ps1` only.)*
 
 ### 3. Back Up Your Opal & Verify the Archive
 Export a full backup from LuCI (*System → Backup / Flash Firmware → Generate archive*) to a safe folder **outside** this repository, then verify its integrity and extract the Dropbear SSH host key fingerprint:
@@ -79,35 +83,78 @@ Export a full backup from LuCI (*System → Backup / Flash Firmware → Generate
 python -B verify_backup.py "C:\path\to\backup-GL-SFT1200.tar.gz"
 ```
 
-### 4. Configure `opal.local.json`
+### 4. Prepare Dedicated Local SSH Keys & `known_hosts`
+Create a dedicated local SSH directory outside the repository, restricted to your Windows user account (verify NTFS ACLs so no other local user has read access):
+
+```powershell
+$sshDir = "$env:LOCALAPPDATA\SFT1200-UniFi-UTR\SSH"
+New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
+
+# 1. Generate a passphrase-less RSA 3072 client key (required for BatchMode=yes)
+ssh-keygen -t rsa -b 3072 -N "" -C "opal-unifi-admin" -f "$sshDir\opal"
+
+# 2. Extract client_key_pin (SHA256:... field for opal.local.json)
+ssh-keygen -lf "$sshDir\opal.pub"
+
+# 3. Fetch the Opal Dropbear host public key into a temporary file, verify its
+#    SHA256:... fingerprint against verify_backup.py, and write known_hosts ONLY
+#    after an exact match!
+$tmpScan = "$sshDir\host_scan.tmp"
+ssh-keyscan -t ssh-rsa 192.168.8.1 | Set-Content -Encoding ascii $tmpScan
+ssh-keygen -lf $tmpScan
+# Compare the SHA256:... output above with `python -B verify_backup.py <backup.tar.gz>`.
+# Only if they match character-for-character:
+Move-Item -Force $tmpScan "$sshDir\known_hosts"
+```
+
+> **Important distinctions & security scope:**
+> - `host_key_pin` in `opal.local.json` is the `SHA256:...` **fingerprint**, whereas `known_hosts` stores the **full OpenSSH host-key line** (`192.168.8.1 ssh-rsa AAAA...`).
+> - The `command="..."` option installed by `Opal-Access.ps1` pins the source/destination LAN IPs and disables PTY and port/agent/X11 forwarding, but it still executes commands piped to `sh -s` as `root` from the authorized LAN IP — it is **not** a command allowlist. Protect `$sshDir\opal` accordingly.
+
+### 5. Configure `opal.local.json`
 Copy the template and fill in your local values (`opal.local.json` is git-ignored):
 
 ```powershell
 Copy-Item opal.local.json.example opal.local.json
 ```
 
-Edit `opal.local.json`:
-- `host_key_pin`: `SHA256:...` output from `verify_backup.py` (and matching your local `known_hosts`).
-- `client_key_pin`: `SHA256:...` of your dedicated RSA client public key (`opal.pub`) generated with `ssh-keygen -t rsa -b 3072 -C "opal-unifi-admin" -f "$env:LOCALAPPDATA\SFT1200-UniFi\SSH\opal"`.
+> **Which tools read `opal.local.json`?** Only `Install-OpalService.ps1` and `Opal-Access.ps1` read `opal.local.json`. `Preflight.ps1` checks the direct `192.168.8.0/24 → 192.168.8.1` route directly, and `verify_backup.py` takes the `.tar.gz` archive path as a CLI argument.
+
+Edit `opal.local.json` (use Windows environment variables `%LOCALAPPDATA%` / `%USERPROFILE%`, **not** `$HOME`, with `\\` escaping in JSON):
+- `host_key_pin`: `SHA256:...` output from `verify_backup.py` (matching `known_hosts`).
+- `client_key_pin`: `SHA256:...` output from `ssh-keygen -lf "$env:LOCALAPPDATA\SFT1200-UniFi-UTR\SSH\opal.pub"`.
 - `lan_source_ip`: your workstation's Ethernet IP on the Opal LAN (e.g. `192.168.8.100`).
 - `opal_lan_ip`: Opal LAN IP (default `192.168.8.1`).
-- `ssh_dir`: local directory holding `opal`, `opal.pub`, and `known_hosts` (supports `%LOCALAPPDATA%` expansion).
+- `ssh_dir`: local directory holding `opal`, `opal.pub`, and `known_hosts`, e.g. `"%LOCALAPPDATA%\\SFT1200-UniFi-UTR\\SSH"`.
 - `key_comment`: SSH key comment (default `opal-unifi-admin`).
 - `backup_path` & `backup_sha256`: path and SHA-256 of your verified LuCI backup archive.
 - `controller_ip`: UniFi Network controller IP (default `10.0.0.1`).
-- `wlan_id`: optional UniFi WLAN UUID (leave `""` to auto-extract from `setparam`).
+- `wlan_id`: optional UniFi WLAN UUID (`8..64` hex/hyphen characters; leave `""` to auto-extract from `setparam`).
 
-### 5. Run Offline Tests (Optional)
-No router or network access is performed:
+*(Note on reinstallations: running `Install-OpalService.ps1 -Mode Install` over an existing installation preserves any `controller_ip` and `wlan_id` already present in `/etc/config/opal_unifi`.)*
+
+### 6. Run Offline Tests (Optional)
+No router or network access is performed. Install the offline test dependencies first (requires Python >= 3.9, plus Node.js and Git Bash for JS/shell static checks):
+
+```powershell
+python -m pip install cryptography
+python -m pip install --target .deps "lupa==2.9"
+```
+
+Then run all three offline suites (with `inflate.lua` at `refs\openUF\openuf\inflate.lua`):
 
 ```powershell
 .\Preflight.ps1 -SelfTest
 python -B test_agent.py -v
+python -B -c "import sys; from pathlib import Path; sys.path.insert(0, '.deps'); from lupa.lua51 import LuaRuntime; LuaRuntime().execute(Path('test_travel.lua').read_text(encoding='utf8'))"
 ```
 
-*(Running `test_agent.py` and `test_travel.lua` requires Python `cryptography`, `lupa` Lua 5.1 bindings in `.deps/`, `inflate.lua` in `refs/openUF/openuf/`, and optionally `node` + Git `bash` for static UI/shell checks.)*
+Expected outputs:
+- `Preflight.ps1 -SelfTest` → `OK - 9 tests locaux, aucun acces reseau.`
+- `test_agent.py -v` → `Ran 37+ tests ... OK` (0 skipped when Node.js, Git Bash, and PowerShell are installed)
+- `test_travel.lua` → `OK - 42 passive travel cases, Lua 5.1`
 
-### 6. Install Dedicated SSH Key & Deploy the Agent
+### 7. Install Dedicated SSH Key & Deploy the Agent
 ```powershell
 # Verify direct LAN route (no SSH login)
 .\Preflight.ps1
@@ -121,17 +168,17 @@ python -B test_agent.py -v
 .\Install-OpalService.ps1 -Mode Status
 ```
 
-### 7. Adopt in UniFi Network
+### 8. Adopt in UniFi Network
 1. Open **UniFi Network → UniFi Devices** — the Opal appears as **`AC IW`** (`U7IW`, `6.8.2`, *Click to Adopt*).
 2. Click **Adopt**. Within ~15 seconds it upgrades to **AES-128-GCM**, persists `/etc/opal-unifi/state.json` (`0600`), syncs SSIDs/VLANs, and reports Wi-Fi and wired clients.
 3. To manage `LAN 1` / `LAN 2` VLANs, enable **Port VLAN** under *Devices → AC IW → Settings*.
 4. Monitor locally via LuCI at `http://192.168.8.1:8080/cgi-bin/luci/admin/services/opal_unifi` (**Services → UniFi UTR**).
 
-### 8. Clean Uninstall
+### 9. Best-Effort Uninstall & Rollback
 ```powershell
 .\Install-OpalService.ps1 -Mode Uninstall
 ```
-Then remove the device in UniFi Network (*UniFi Devices → Remove*), and optionally revoke the dedicated SSH key with `.\Opal-Access.ps1 -Mode Remove`.
+`-Mode Uninstall` stops the agent, removes all service/code/LuCI files and `unifi_v*` / `sw_unifi_v*` / `rt_unifi_v*` UCI sections, and performs a **best-effort** restoration of `/etc/opal-unifi/preinstall-uci` (`PREINSTALL_SNAPSHOT_REMOVED` when clean, or `UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED` if any warning or leftover UCI section remains). Always run the post-uninstall checks in [QUALIFICATION-OPAL-V2.md](QUALIFICATION-OPAL-V2.md); your verified LuCI backup archive remains the authoritative rollback reference. Then remove the device in UniFi Network (*UniFi Devices → Remove*), and optionally revoke the dedicated SSH key with `.\Opal-Access.ps1 -Mode Remove`.
 
 ---
 
@@ -157,8 +204,8 @@ Then remove the device in UniFi Network (*UniFi Devices → Remove*), and option
 | `luci/view/opal_unifi/status.htm` | ES5 LuCI Overview dashboard with live badges & redacted logs |
 | `Install-OpalService.ps1` | Windows deployer (`Install`, `Status`, `Logs`, `Restart`, `Uninstall`) via `opal.local.json` |
 | `Opal-Access.ps1` | Pinned SSH key manager (`Install`, `Check`, `Inspect`, `Remove`) via `opal.local.json` |
-| `Preflight.ps1` | Direct-LAN & TCP 22 route preflight checker (`-SelfTest` offline mode) |
-| `verify_backup.py` | In-memory LuCI `.tar.gz` backup validator & Dropbear host-key fingerprint extractor |
+| `Preflight.ps1` | Direct-LAN (`192.168.8.0/24 → 192.168.8.1`) & TCP 22 route preflight checker (`-SelfTest` offline mode; does not read `opal.local.json`) |
+| `verify_backup.py` | In-memory LuCI `.tar.gz` backup validator & Dropbear host-key fingerprint extractor (takes archive path as CLI argument; does not read `opal.local.json`) |
 | `opal.local.json.example` | Configuration template for local Windows tooling |
 | `test_agent.py`, `test_travel.lua` | Offline unit, regression, ES5 UI, and static shell/PowerShell test suites |
 
@@ -170,7 +217,10 @@ Then remove the device in UniFi Network (*UniFi Devices → Remove*), and option
   Official UniFi Travel Router (`UTREA06`) adoption relies on Ubiquiti's cloud-authenticated Teleport tunnel rather than the local L3 `inform` protocol. Using the `U7IW` (UniFi AC In-Wall) profile provides native UniFi Network L3 adoption, Wi-Fi SSID/VLAN provisioning, and 2-LAN + 1-WAN Port Manager support while running standard WireGuard full-tunnel directly to your own gateway.
 - **Switch port link speed is read-only**: the stock `sfax8_eswitch` kernel driver exposes port link negotiation as read-only; keep *Auto Negotiate Link Speed* enabled in UniFi Port Manager.
 - **Backup prerequisite**: `Install-OpalService.ps1 -Mode Install` intentionally refuses to proceed without a verified SHA-256 backup archive configured in `opal.local.json`.
-- **External `inflate.lua` dependency**: not vendored in this repository; must be provided from openUF before installation or offline test execution.
+- **Default supported topology & firewall subnets**: `wifi_sync.lua` targets the default Opal LAN (`192.168.8.0/24`), home LAN (`10.0.0.0/24`), and inter-VLAN `192.168.0.0/16` block rules; these subnets are **not** automatically rewritten from `opal.local.json`.
+- **Fail-closed dependency & routing split**: isolated VLAN fail-closed behavior relies on GL.iNet table `1001`'s `blackhole default proto static metric 254` (with `fwd_*_wan` present as fallback if WireGuard is disabled). In `transport_mode='auto'`, only the agent's own controller transport (`opal_run.lua`) fails over between direct LAN/main route and `wgclient1`, while isolated VLAN clients (`rt_unifi_v*`) remain pinned to table `1001`.
+- **Hardware qualification transparency**: during the 45 s post-conntrack-purge WireGuard outage window, IoT test clients did not re-associate (`FAILED` neighbor state; zero WAN leak observed), and the `WG Unverified` (`wg_up=true` + `vpn=unknown`) LuCI state was validated in Node.js on a synthetic payload. See [QUALIFICATION-OPAL-V2.md](QUALIFICATION-OPAL-V2.md) for full details.
+- **External `inflate.lua` dependency**: not vendored in this repository; must be fetched from [yesrab/openUF](https://github.com/yesrab/openUF) (`21505ccca65862301915c084b91b7e8078691d45`) before installation or offline test execution.
 
 ---
 

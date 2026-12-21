@@ -24,6 +24,43 @@ function Assert-IPv4 {
     if ($Value -notmatch '^([0-9]{1,3}\.){3}[0-9]{1,3}$') {
         throw "Invalid IPv4 address for '$Name': '$Value'."
     }
+    foreach ($part in $Value.Split('.')) {
+        if ($part -notmatch '^(0|[1-9][0-9]*)$' -or [int]$part -lt 0 -or [int]$part -gt 255) {
+            throw "Invalid IPv4 address for '$Name': '$Value'."
+        }
+    }
+}
+
+function Get-ValidatedPublicKey {
+    param([string]$PubPath, [string]$ExpectedComment)
+    if (-not (Test-Path -LiteralPath $PubPath -PathType Leaf)) {
+        throw "Public key file not found: '$PubPath'."
+    }
+    $raw = ([IO.File]::ReadAllText($PubPath)).Replace("`r", '')
+    $lines = @($raw -split "`n" | Where-Object { $_ -ne '' })
+    if ($lines.Count -ne 1) {
+        throw "Public key file '$PubPath' must contain exactly one non-empty line (found $($lines.Count))."
+    }
+    $line = $lines[0].Trim()
+    if ($line -cnotmatch ('^ssh-rsa ([A-Za-z0-9+/]+=*) ' + [regex]::Escape($ExpectedComment) + '$')) {
+        throw "Public key format or comment mismatch (expected comment '$ExpectedComment')."
+    }
+    $blob = $Matches[1]
+    $markers = @(
+        '__PUBLIC__',
+        '__BLOB__',
+        '__KEY_COMMENT__',
+        '__KEY_COMMENT_BRE__',
+        '__LAN_SOURCE_IP__',
+        '__OPAL_LAN_IP__',
+        '__CONTROLLER_IP__'
+    )
+    foreach ($marker in $markers) {
+        if ($line.Contains($marker) -or $ExpectedComment.Contains($marker)) {
+            throw "Public key or comment contains reserved substitution marker '$marker'."
+        }
+    }
+    return @{ Line = $line; Blob = $blob }
 }
 
 $pin          = Get-RequiredConfigValue $cfg 'host_key_pin'
@@ -39,8 +76,8 @@ $keyComment   = if ([string]::IsNullOrWhiteSpace([string]$cfg.key_comment)) { 'o
 Assert-IPv4 $lanSourceIp 'lan_source_ip'
 Assert-IPv4 $opalLanIp 'opal_lan_ip'
 Assert-IPv4 $controllerIp 'controller_ip'
-if ($keyComment -cnotmatch '^[A-Za-z0-9._-]+$') {
-    throw "Invalid 'key_comment' in '$ConfigPath': must match ^[A-Za-z0-9._-]+$."
+if ($keyComment -match 'REPLACE_WITH_' -or $keyComment -cnotmatch '^[A-Za-z0-9._-]+$') {
+    throw "Invalid 'key_comment' in '$ConfigPath': must not contain 'REPLACE_WITH_' and must match ^[A-Za-z0-9._-]+$."
 }
 $keyCommentBre = $keyComment.Replace('.', '\.')
 
@@ -74,10 +111,7 @@ if ($Mode -eq 'Install') {
     if ((Get-FileHash $backup -Algorithm SHA256).Hash -ine $backupSha256 -or (python -B verify_backup.py $backup) -cne $pin) {
         throw 'Backup verification failed'
     }
-    $pub = (Get-Content -Raw "$dir\opal.pub").Trim()
-    if ($pub -cnotmatch ('^ssh-rsa [A-Za-z0-9+/]+=* ' + [regex]::Escape($keyComment) + '$')) {
-        throw "Public key format or comment mismatch (expected comment '$keyComment')"
-    }
+    $pubInfo = Get-ValidatedPublicKey "$dir\opal.pub" $keyComment
     $options += @('-o','PreferredAuthentications=password','-o','NumberOfPasswordPrompts=1')
     $payload = @'
 umask 077
@@ -104,25 +138,34 @@ echo INSTALLED
         Replace('__OPAL_LAN_IP__', $opalLanIp).
         Replace('__KEY_COMMENT_BRE__', $keyCommentBre).
         Replace('__KEY_COMMENT__', $keyComment).
-        Replace('__PUBLIC__', $pub).
-        Replace('__BLOB__', ($pub -split ' ')[1])
+        Replace('__PUBLIC__', $pubInfo.Line).
+        Replace('__BLOB__', $pubInfo.Blob)
     'WAITING' | Set-Content access-local.txt
 } else {
     $options += @('-i',"$dir\opal",'-o','IdentitiesOnly=yes','-o','BatchMode=yes','-o','PubkeyAcceptedAlgorithms=+ssh-rsa','-o','PreferredAuthentications=publickey')
 }
 
 if ($Mode -eq 'Remove') {
+    $pubInfo = Get-ValidatedPublicKey "$dir\opal.pub" $keyComment
     $payload = @'
+umask 077
 f=/etc/dropbear/authorized_keys
 test ! -L "$f" && test -f "$f" || exit 25
+before=$(wc -l < "$f")
 test "$(grep -c ' __KEY_COMMENT_BRE__$' "$f")" = 1
-grep -Fq ' __PUBLIC__' "$f"
-sed -i '/ __KEY_COMMENT_BRE__$/d' "$f"
+test "$(grep -Fc ' __PUBLIC__' "$f")" = 1
+tmp="${f}.tmp.$$"
+rm -f "$tmp"
+grep -Fv ' __PUBLIC__' "$f" > "$tmp" || true
+after=$(wc -l < "$tmp")
+test "$after" -eq $((before - 1)) || { rm -f "$tmp"; exit 26; }
+chmod 600 "$tmp"
+mv "$tmp" "$f"
 echo REMOVED
 '@
     $payload = $payload.
         Replace('__KEY_COMMENT_BRE__', $keyCommentBre).
-        Replace('__PUBLIC__', (Get-Content -Raw "$dir\opal.pub").Trim())
+        Replace('__PUBLIC__', $pubInfo.Line)
 }
 
 if ($Mode -eq 'Inspect') {

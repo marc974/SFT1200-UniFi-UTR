@@ -6,29 +6,60 @@ Cette procédure permet d'installer, configurer, vérifier ou désinstaller comp
 
 ## 1. Prérequis
 
-### Sur la passerelle / le contrôleur UniFi
+### Sur la passerelle / le contrôleur UniFi (pré-requis déjà en place)
+Pour respecter la promesse **zéro modification côté UniFi** lors du déploiement de l'Opal, ces éléments doivent déjà être configurés sur votre passerelle / contrôleur UniFi :
 1. **Serveur WireGuard actif** (ex. `Travel-GL-WireGuard`, sous-réseau `10.99.0.1/24`, port UDP `51820`) avec un profil client dédié pour l'Opal (`10.99.0.2/32`) et un nom DNS dynamique (`vpn.example.com:51820`).
 2. **Règle pare-feu** autorisant le sous-réseau WireGuard (`10.99.0.0/24`) vers le port `8080/TCP` (inform) et les sous-réseaux maison souhaités.
 3. **WLAN configurés** dans UniFi Network (ex. `Home-WiFi` Default, `IoT` VLAN 2, `Guest-Isolated` VLAN 30).
 
 ### Sur le GL.iNet Opal
 1. Firmware GL.iNet 4.8.3 d'origine en mode routeur (`WAN` = `swport 0` / `eth0.2`, `LAN 1` = `swport 1`, `LAN 2` = `swport 2`, `br-lan` `192.168.8.1/24`).
+   - *Topologie par défaut supportée* : LAN Opal `192.168.8.0/24`, LAN maison `10.0.0.0/24`, et blocage inter-VLAN `192.168.0.0/16` dans `wifi_sync.lua` (ces sous-réseaux ne sont **pas** réécrits automatiquement par `opal.local.json`).
 2. **Client WireGuard GL.iNet (`wgclient1`)** configuré avec le profil de la passerelle UniFi :
    - Activé au démarrage (`network.wgclient1.disabled='0'`).
-   - **Full-tunnel** : `AllowedIPs = 0.0.0.0/0` (tout le trafic Internet sort par la passerelle maison comme un UTR).
+   - **Full-tunnel** : `AllowedIPs = 0.0.0.0/0` (tout le trafic Internet sort par la passerelle maison comme un UTR) ; le comportement fail-closed des VLAN isolés s'appuie sur la route `blackhole default proto static metric 254` de la table `1001` GL.iNet (avec `fwd_*_wan` présent en repli si WireGuard est désactivé).
    - `PersistentKeepalive = 25`, DNS maison (ex. `10.0.0.1`).
-3. **Sauvegarde LuCI** exportée hors du dépôt avant toute modification (*System → Backup / Flash Firmware → Generate archive*) et vérifiée avec `verify_backup.py`.
+3. **Sauvegarde LuCI** exportée hors du dépôt avant toute modification (*System → Backup / Flash Firmware → Generate archive*) et vérifiée avec `verify_backup.py` (nécessite **Python >= 3.9** pour `str.removeprefix()`).
 
-### Sur le poste Windows (configuration locale `opal.local.json`)
-1. Placer `inflate.lua` (issu d'openUF) dans `refs\openUF\openuf\inflate.lua` (ou à la racine du dépôt).
-2. Générer une clé SSH RSA dédiée (`opal` / `opal.pub`) dans un dossier local hors du dépôt (ex. `%LOCALAPPDATA%\SFT1200-UniFi\SSH`) et préparer `known_hosts` avec l'empreinte Dropbear vérifiée par `verify_backup.py`.
-3. Copier `opal.local.json.example` vers `opal.local.json` (ignoré par Git) et renseigner :
+### Sur le poste Windows (`inflate.lua`, préparation SSH et `opal.local.json`)
+1. **Télécharger `inflate.lua`** depuis [yesrab/openUF](https://github.com/yesrab/openUF) épinglé au commit `21505ccca65862301915c084b91b7e8078691d45` (git blob `37ae19d4f9df63e1ef343a34c9100189b7ede01b`) :
+   ```powershell
+   New-Item -ItemType Directory -Force -Path .\refs\openUF\openuf | Out-Null
+   Invoke-WebRequest `
+     -Uri "https://raw.githubusercontent.com/yesrab/openUF/21505ccca65862301915c084b91b7e8078691d45/openuf/inflate.lua" `
+     -OutFile ".\refs\openUF\openuf\inflate.lua"
+   ```
+   *(Le chemin exact `refs\openUF\openuf\inflate.lua` est requis par `test_agent.py` ; le repli `inflate.lua` à la racine du dépôt ne concerne que l'installateur `Install-OpalService.ps1`.)*
+2. **Préparer le dossier SSH local et la clé dédiée** (hors du dépôt, avec ACL Windows restreintes à l'utilisateur courant) :
+   ```powershell
+   $sshDir = "$env:LOCALAPPDATA\SFT1200-UniFi-UTR\SSH"
+   New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
+
+   # Générer une clé RSA 3072 sans passphrase (requis par BatchMode=yes)
+   ssh-keygen -t rsa -b 3072 -N "" -C "opal-unifi-admin" -f "$sshDir\opal"
+
+   # Extraire client_key_pin (format SHA256:... pour opal.local.json)
+   ssh-keygen -lf "$sshDir\opal.pub"
+
+   # Récupérer la clé hôte Dropbear, vérifier son empreinte face à verify_backup.py,
+   # puis écrire known_hosts UNIQUEMENT après concordance exacte :
+   $tmpScan = "$sshDir\host_scan.tmp"
+   ssh-keyscan -t ssh-rsa 192.168.8.1 | Set-Content -Encoding ascii $tmpScan
+   ssh-keygen -lf $tmpScan
+   # Comparer l'empreinte SHA256:... ci-dessus avec : python -B verify_backup.py <backup.tar.gz>
+   # Uniquement en cas de concordance exacte :
+   Move-Item -Force $tmpScan "$sshDir\known_hosts"
+   ```
+   - *Distinction importante* : `host_key_pin` contient l'empreinte `SHA256:...`, alors que `known_hosts` contient la ligne OpenSSH complète (`192.168.8.1 ssh-rsa AAAA...`).
+   - *Portée sécurité* : la restriction `command="..."` posée par `Opal-Access.ps1` borne les IP source/destination et interdit PTY et forwarding, mais reste une clé d'administration `root` depuis l'IP LAN autorisée (ce n'est pas une allowlist de commandes).
+3. **Configurer `opal.local.json`** : copier `opal.local.json.example` vers `opal.local.json` (ignoré par Git). **Seuls `Install-OpalService.ps1` et `Opal-Access.ps1` lisent `opal.local.json`** (`Preflight.ps1` contrôle la route directe `192.168.8.0/24 → 192.168.8.1`, et `verify_backup.py` prend l'archive en argument). Utiliser `%LOCALAPPDATA%` / `%USERPROFILE%` (pas `$HOME`) avec échappement `\\` en JSON :
    - `host_key_pin` et `client_key_pin` (`SHA256:...`),
    - `lan_source_ip` (IP Ethernet du poste Windows sur le LAN de l'Opal, ex. `192.168.8.100`),
    - `opal_lan_ip` (`192.168.8.1`),
-   - `ssh_dir`, `key_comment` (ex. `opal-unifi-admin`),
+   - `ssh_dir` (ex. `"%LOCALAPPDATA%\\SFT1200-UniFi-UTR\\SSH"`), `key_comment` (ex. `opal-unifi-admin`),
    - `backup_path` et `backup_sha256`,
-   - `controller_ip` (`10.0.0.1`) et `wlan_id` (optionnel, laisser `""` pour l'extraction automatique).
+   - `controller_ip` (`10.0.0.1`) et `wlan_id` (optionnel, `8..64` caractères hexadécimaux/tirets ; laisser `""` pour l'extraction automatique).
+   - *Réinstallation* : une réinstallation (`-Mode Install`) conserve `controller_ip` et `wlan_id` déjà présents dans `/etc/config/opal_unifi`.
 
 ---
 
@@ -44,9 +75,12 @@ Depuis le dossier du dépôt `SFT1200-UniFi-UTR` (poste Windows branché en Ethe
 .\Opal-Access.ps1 -Mode Install
 .\Opal-Access.ps1 -Mode Check
 
-# 3. Lancer les tests hors ligne (optionnel)
+# 3. Lancer les tests hors ligne (optionnel — nécessite Python >= 3.9,
+#    `python -m pip install cryptography`, `python -m pip install --target .deps "lupa==2.9"`,
+#    `refs\openUF\openuf\inflate.lua`, et Node.js + Git Bash pour les contrôles JS/shell)
 .\Preflight.ps1 -SelfTest
 python -B test_agent.py -v
+python -B -c "import sys; from pathlib import Path; sys.path.insert(0, '.deps'); from lupa.lua51 import LuaRuntime; LuaRuntime().execute(Path('test_travel.lua').read_text(encoding='utf8'))"
 
 # 4. Installer l'agent Lua, procd, hook WireGuard, synchro Wi-Fi/VLAN/ports et page LuCI
 .\Install-OpalService.ps1 -Mode Install
@@ -91,9 +125,9 @@ python -B test_agent.py -v
 1. **Brancher le câble WAN** (hôtel, bureau, etc.) — ou connecter l'Opal en **répéteur Wi-Fi / partage USB** depuis `http://192.168.8.1/` (les hotspots déjà enregistrés se reconnectent automatiquement).
 2. Dès que le WAN obtient une IP :
    - `wgclient1` monte automatiquement en **full-tunnel (`0.0.0.0/0`)** vers la passerelle UniFi maison.
-   - `opal-unifi` (`transport_mode='auto'`) détecte que le contrôleur (`10.0.0.1`) n'est plus local et **bascule automatiquement sur `wgclient1` (`10.99.0.2`)** via la table `1001`.
-   - Tous les appareils (sur `Home-WiFi`, `IoT`, `Guest-Isolated` ou LAN 1/LAN 2) sortent par le tunnel WireGuard tout en conservant l'isolation VLAN.
-3. De retour sur le réseau local (`10.0.0.0/24` sur le WAN), l'agent repasse automatiquement en direct sur `eth0.2`.
+   - `opal-unifi` (`opal_run.lua` en `transport_mode='auto'`) détecte que le contrôleur (`10.0.0.1`) n'est plus local et **bascule automatiquement le transport de l'agent sur `wgclient1` (`10.99.0.2`)** via la table `1001`.
+   - Les clients des VLAN isolés (`rt_unifi_v*`) restent routés vers la table `1001` (`blackhole default proto static metric 254` si WireGuard tombe, avec `fwd_*_wan` en repli uniquement si WireGuard est désactivé) tout en conservant l'isolation VLAN.
+3. De retour sur le réseau local (`10.0.0.0/24` sur le WAN), le transport de l'agent (`opal_run.lua`) repasse automatiquement en direct sur `eth0.2` (route principale), tandis que les VLAN isolés restent régis par `rt_unifi_v*` vers la table `1001`.
 
 ---
 
@@ -111,10 +145,10 @@ python -B test_agent.py -v
 
 ---
 
-## 6. Désinstallation complète (retour arrière propre)
+## 6. Désinstallation (*best-effort*) et retour arrière
 
 ```powershell
 .\Install-OpalService.ps1 -Mode Uninstall
 ```
 
-Cette commande arrête et désactive `opal-unifi`, restaure `network.vlan_lan.ports` et `wireless.default_radio0/1` depuis `/etc/opal-unifi/preinstall-uci/`, supprime tous les objets `unifi_v*` / `sw_unifi_v*`, le service `procd`, le hook `hotplug.d`, `/usr/lib/opal-unifi`, `/etc/opal-unifi`, `/etc/config/opal_unifi` et la page LuCI sans toucher au WAN, au LAN principal ni à GL.iNet. Retirer ensuite l'appareil via **Remove** dans UniFi Devices (et `.\Opal-Access.ps1 -Mode Remove` si souhaité pour révoquer la clé SSH dédiée).
+Cette commande arrête et désactive `opal-unifi`, supprime tous les objets `unifi_v*` / `sw_unifi_v*` / `rt_unifi_v*`, le service `procd`, le hook `hotplug.d`, `/usr/lib/opal-unifi`, `/etc/config/opal_unifi` et la page LuCI, et effectue une **tentative *best-effort* de restauration UCI** (`network.vlan_lan.ports` et `wireless.default_radio0/1` depuis `/etc/opal-unifi/preinstall-uci/`) sans toucher au WAN, au LAN principal ni à GL.iNet. Si la restauration est propre et sans résidu UCI, `/etc/opal-unifi` est supprimé (`PREINSTALL_SNAPSHOT_REMOVED`) ; sinon `/etc/opal-unifi/preinstall-uci` est conservé (`UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED`). Exécuter les vérifications post-désinstallation obligatoires décrites dans [QUALIFICATION-OPAL-V2.md](QUALIFICATION-OPAL-V2.md) ; la sauvegarde LuCI complète reste la référence de rollback. Retirer ensuite l'appareil via **Remove** dans UniFi Devices (et `.\Opal-Access.ps1 -Mode Remove` si souhaité pour révoquer la clé SSH dédiée).

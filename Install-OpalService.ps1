@@ -24,6 +24,11 @@ function Assert-IPv4 {
     if ($Value -notmatch '^([0-9]{1,3}\.){3}[0-9]{1,3}$') {
         throw "Invalid IPv4 address for '$Name': '$Value'."
     }
+    foreach ($part in $Value.Split('.')) {
+        if ($part -notmatch '^(0|[1-9][0-9]*)$' -or [int]$part -lt 0 -or [int]$part -gt 255) {
+            throw "Invalid IPv4 address for '$Name': '$Value'."
+        }
+    }
 }
 
 $pin          = Get-RequiredConfigValue $cfg 'host_key_pin'
@@ -39,8 +44,8 @@ $wlanId       = if ($null -eq $cfg.wlan_id) { '' } else { ([string]$cfg.wlan_id)
 Assert-IPv4 $lanSourceIp 'lan_source_ip'
 Assert-IPv4 $opalLanIp 'opal_lan_ip'
 Assert-IPv4 $controllerIp 'controller_ip'
-if ($wlanId -ne '' -and ($wlanId -match 'REPLACE_WITH_' -or $wlanId -cnotmatch '^[A-Za-z0-9-]+$')) {
-    throw "Invalid optional 'wlan_id' in '$ConfigPath': must be empty or match ^[A-Za-z0-9-]+$."
+if ($wlanId -ne '' -and ($wlanId -match 'REPLACE_WITH_' -or $wlanId.Length -lt 8 -or $wlanId.Length -gt 64 -or $wlanId -cnotmatch '^[0-9a-fA-F-]+$')) {
+    throw "Invalid optional 'wlan_id' in '$ConfigPath': must be empty or 8..64 hex/hyphen characters matching ^[0-9a-fA-F-]+$."
 }
 
 if (((ssh-keygen.exe -lf "$dir\known_hosts") -split ' ')[1] -cne $pin) { throw 'Host pin mismatch' }
@@ -311,23 +316,31 @@ if [ -x /etc/init.d/opal-unifi ]; then
     /etc/init.d/opal-unifi stop || true
     /etc/init.d/opal-unifi disable || true
 fi
+_restore_warn=0
 if [ -f /etc/opal-unifi/preinstall-uci/vlan_lan_ports ]; then
-    ORIG_LAN_PORTS=$(cat /etc/opal-unifi/preinstall-uci/vlan_lan_ports)
-    test -n "$ORIG_LAN_PORTS" || { echo INVALID_SAVED_LAN_PORTS; exit 34; }
-    uci set "network.vlan_lan.ports=$ORIG_LAN_PORTS" || true
+    ORIG_LAN_PORTS=$(cat /etc/opal-unifi/preinstall-uci/vlan_lan_ports 2>/dev/null || true)
+    if [ -n "$ORIG_LAN_PORTS" ]; then
+        uci set "network.vlan_lan.ports=$ORIG_LAN_PORTS" || _restore_warn=1
+    else
+        _restore_warn=1
+    fi
 else
-    uci set network.vlan_lan.ports='1 2 5t' || true
+    uci set network.vlan_lan.ports='1 2 5t' || _restore_warn=1
 fi
 for sec in default_radio0 default_radio1; do
     if [ -f "/etc/opal-unifi/preinstall-uci/$sec.uci" ]; then
-        uci -q delete "wireless.$sec.key" || true
+        for opt in ssid encryption key hidden isolate disabled; do
+            if uci -q get "wireless.$sec.$opt" >/dev/null 2>&1; then
+                uci -q delete "wireless.$sec.$opt" || _restore_warn=1
+            fi
+        done
         while IFS= read -r line; do
             case "$line" in
                 wireless."$sec".*=*)
                     k=${line%%=*}
                     v=${line#*=}
                     v=$(printf '%s' "$v" | sed "s/^'//; s/'$//")
-                    uci set "$k=$v" || true
+                    uci set "$k=$v" || _restore_warn=1
                     ;;
             esac
         done < "/etc/opal-unifi/preinstall-uci/$sec.uci"
@@ -341,7 +354,7 @@ cleanup_uci_sections() {
     _pkg=$1
     _pat=$2
     for _s in $({ uci show "$_pkg" 2>/dev/null || true; } | sed -n "$_pat"); do
-        uci -q delete "$_pkg.$_s" || true
+        uci -q delete "$_pkg.$_s" || _restore_warn=1
     done
 }
 cleanup_uci_sections network 's/^network\.\(sw_unifi_v[0-9][0-9]*\|unifi_v[0-9][0-9]*\|rt_unifi_v[0-9][0-9]*\)=.*/\1/p'
@@ -350,15 +363,32 @@ cleanup_uci_sections firewall 's/^firewall\.\([a-z_]*unifi_v[0-9][0-9]*[a-z_]*\)
 cleanup_uci_sections wireless 's/^wireless\.\(unifi_v[0-9][0-9]*_r[01]\)=.*/\1/p; s/^wireless\.\(unifi_v[0-9][0-9]*_r[01]_[0-9][0-9]*\)=.*/\1/p'
 # Commits and reloads are best-effort: their failure must not stop the
 # remaining cleanup or the final hard checks below.
-uci commit network || true
-uci commit dhcp || true
-uci commit firewall || true
-uci commit wireless || true
-/etc/init.d/network reload || true
-/etc/init.d/dnsmasq reload || true
-/etc/init.d/firewall reload || true
-wifi reload || true
-rm -rf /etc/init.d/opal-unifi /etc/hotplug.d/iface/99-opal-unifi /usr/lib/opal-unifi /etc/opal-unifi /etc/config/opal_unifi /tmp/opal-unifi-status.json /usr/lib/lua/luci/controller/opal_unifi.lua /usr/lib/lua/luci/model/cbi/opal_unifi.lua /usr/lib/lua/luci/view/opal_unifi /tmp/luci-indexcache /tmp/luci-modulecache/*
+uci commit network || _restore_warn=1
+uci commit dhcp || _restore_warn=1
+uci commit firewall || _restore_warn=1
+uci commit wireless || _restore_warn=1
+/etc/init.d/network reload || _restore_warn=1
+/etc/init.d/dnsmasq reload || _restore_warn=1
+/etc/init.d/firewall reload || _restore_warn=1
+wifi reload || _restore_warn=1
+_leftover=0
+for _chk in \
+    "$({ uci show network 2>/dev/null || true; } | sed -n 's/^network\.\(sw_unifi_v[0-9][0-9]*\|unifi_v[0-9][0-9]*\|rt_unifi_v[0-9][0-9]*\)=.*/\1/p')" \
+    "$({ uci show dhcp 2>/dev/null || true; } | sed -n 's/^dhcp\.\(unifi_v[0-9][0-9]*\)=.*/\1/p')" \
+    "$({ uci show firewall 2>/dev/null || true; } | sed -n 's/^firewall\.\([a-z_]*unifi_v[0-9][0-9]*[a-z_]*\)=.*/\1/p')" \
+    "$({ uci show wireless 2>/dev/null || true; } | sed -n 's/^wireless\.\(unifi_v[0-9][0-9]*_r[01]\)=.*/\1/p; s/^wireless\.\(unifi_v[0-9][0-9]*_r[01]_[0-9][0-9]*\)=.*/\1/p')"; do
+    if [ -n "$_chk" ]; then
+        _leftover=1
+    fi
+done
+rm -rf /etc/init.d/opal-unifi /etc/hotplug.d/iface/99-opal-unifi /usr/lib/opal-unifi /etc/config/opal_unifi /tmp/opal-unifi-status.json /usr/lib/lua/luci/controller/opal_unifi.lua /usr/lib/lua/luci/model/cbi/opal_unifi.lua /usr/lib/lua/luci/view/opal_unifi /tmp/luci-indexcache /tmp/luci-modulecache/*
+if [ "$_restore_warn" = "0" ] && [ "$_leftover" = "0" ]; then
+    rm -rf /etc/opal-unifi
+    echo PREINSTALL_SNAPSHOT_REMOVED
+else
+    rm -f /etc/opal-unifi/state.json /etc/opal-unifi/state.json.tmp
+    echo UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED
+fi
 sleep 1
 PID=$(pgrep -f '/usr/lib/opal-unifi/opal_run.lua' || true)
 test -z "$PID" || { echo STILL_RUNNING; exit 33; }

@@ -1248,6 +1248,156 @@ class TestInstallScriptStatic(unittest.TestCase):
         for k, v in data.items():
             self.assertIsInstance(v, str, f"key {k} must be string")
 
+    def _pwsh(self):
+        pwsh = shutil.which("pwsh") or shutil.which("powershell")
+        if not pwsh:
+            self.skipTest("PowerShell not available")
+        return pwsh
+
+    def _load_ps_function(self, script_name, func_name):
+        """Return a PowerShell snippet that loads only the named function AST without executing the script."""
+        script = str(ROOT / script_name).replace("'", "''")
+        return (
+            f"$e=$null;$t=$null;"
+            f"$ast=[System.Management.Automation.Language.Parser]::ParseFile('{script}',[ref]$t,[ref]$e);"
+            f"if($e.Count -gt 0){{throw 'parse error'}};"
+            f"$fn=$ast.Find({{param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq '{func_name}'}},$true);"
+            f"if(-not $fn){{throw 'missing {func_name}'}};"
+            f"Invoke-Expression $fn.Extent.Text;"
+        )
+
+    def test_assert_ipv4_strict_in_both_scripts(self):
+        pwsh = self._pwsh()
+        for script_name in ("Install-OpalService.ps1", "Opal-Access.ps1"):
+            with self.subTest(script=script_name):
+                loader = self._load_ps_function(script_name, "Assert-IPv4")
+                ps = loader + (
+                    "foreach($ok in @('192.168.8.100','10.0.0.1','0.0.0.0')){ Assert-IPv4 $ok 'ip' };"
+                    "foreach($bad in @('256.0.0.1','999.1.1.1','01.2.3.4','192.168.08.1','192.168.8','1.2.3.4.5')){"
+                    "  $threw=$false; try{ Assert-IPv4 $bad 'ip' }catch{ $threw=$true };"
+                    "  if(-not $threw){ throw ('Accepted invalid IPv4: ' + $bad) }"
+                    "};"
+                    "Write-Output 'IPV4_OK'"
+                )
+                proc = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("IPV4_OK", proc.stdout)
+
+    def test_opal_access_rejects_placeholder_key_comment(self):
+        pwsh = self._pwsh()
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "opal.local.json"
+            cfg_path.write_text(json.dumps({
+                "host_key_pin": "SHA256:dummyhostpin",
+                "client_key_pin": "SHA256:dummyclientpin",
+                "lan_source_ip": "192.168.8.100",
+                "opal_lan_ip": "192.168.8.1",
+                "ssh_dir": td,
+                "key_comment": "REPLACE_WITH_COMMENT",
+                "backup_path": str(Path(td) / "backup.tar.gz"),
+                "backup_sha256": "A" * 64,
+                "controller_ip": "10.0.0.1",
+                "wlan_id": "",
+            }), encoding="utf8")
+            script = str(ROOT / "Opal-Access.ps1")
+            proc = subprocess.run(
+                [pwsh, "-NoProfile", "-NonInteractive", "-File", script, "-Mode", "Check", "-ConfigPath", str(cfg_path)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("key_comment", proc.stdout + proc.stderr)
+
+    def test_install_opalservice_wlan_id_validation(self):
+        pwsh = self._pwsh()
+        script = str(ROOT / "Install-OpalService.ps1")
+        with tempfile.TemporaryDirectory() as td:
+            base = {
+                "host_key_pin": "SHA256:dummyhostpin",
+                "client_key_pin": "SHA256:dummyclientpin",
+                "lan_source_ip": "192.168.8.100",
+                "opal_lan_ip": "192.168.8.1",
+                "ssh_dir": td,
+                "key_comment": "opal-unifi-admin",
+                "backup_path": str(Path(td) / "backup.tar.gz"),
+                "backup_sha256": "A" * 64,
+                "controller_ip": "10.0.0.1",
+            }
+            for bad_id in ("zzzz-invalid", "1234567", "REPLACE_WITH_WLAN_ID"):
+                with self.subTest(bad_wlan_id=bad_id):
+                    cfg_path = Path(td) / "bad.json"
+                    cfg_path.write_text(json.dumps({**base, "wlan_id": bad_id}), encoding="utf8")
+                    proc = subprocess.run(
+                        [pwsh, "-NoProfile", "-NonInteractive", "-File", script, "-Mode", "Status", "-ConfigPath", str(cfg_path)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("wlan_id", proc.stdout + proc.stderr)
+            for ok_id in ("", "11111111-1111-4111-8111-111111111111", "65f0a1b2c3d4e5f601234567"):
+                with self.subTest(ok_wlan_id=ok_id):
+                    cfg_path = Path(td) / "ok.json"
+                    cfg_path.write_text(json.dumps({**base, "wlan_id": ok_id}), encoding="utf8")
+                    proc = subprocess.run(
+                        [pwsh, "-NoProfile", "-NonInteractive", "-File", script, "-Mode", "Status", "-ConfigPath", str(cfg_path)],
+                        capture_output=True, text=True,
+                    )
+                    # Passes wlan_id check and stops at host key pin check before any SSH call.
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertNotIn("wlan_id", proc.stdout + proc.stderr)
+                    self.assertIn("Host pin mismatch", proc.stdout + proc.stderr)
+
+    def test_get_validated_public_key_and_symmetric_usage(self):
+        pwsh = self._pwsh()
+        loader = self._load_ps_function("Opal-Access.ps1", "Get-ValidatedPublicKey")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            valid_pub = td_p / "valid.pub"
+            valid_pub.write_text("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDummyBlob== opal-unifi-admin\n", encoding="utf8")
+            multi_pub = td_p / "multi.pub"
+            multi_pub.write_text(
+                "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDummyBlob== opal-unifi-admin\n"
+                "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQSecondLine== opal-unifi-admin\n",
+                encoding="utf8",
+            )
+            badfmt_pub = td_p / "badfmt.pub"
+            badfmt_pub.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDummy opal-unifi-admin\n", encoding="utf8")
+            wrongcmt_pub = td_p / "wrongcmt.pub"
+            wrongcmt_pub.write_text("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDummyBlob== other-comment\n", encoding="utf8")
+            marker_pub = td_p / "marker.pub"
+            marker_pub.write_text("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDummyBlob== __PUBLIC__\n", encoding="utf8")
+
+            def esc(p):
+                return str(p).replace("'", "''")
+
+            ps = loader + (
+                f"$r = Get-ValidatedPublicKey '{esc(valid_pub)}' 'opal-unifi-admin';"
+                f"if($r.Blob -ne 'AAAAB3NzaC1yc2EAAAADAQABAAABAQDummyBlob=='){{throw 'bad blob'}};"
+                f"foreach($case in @("
+                f"  @('{esc(multi_pub)}','opal-unifi-admin'),"
+                f"  @('{esc(badfmt_pub)}','opal-unifi-admin'),"
+                f"  @('{esc(wrongcmt_pub)}','opal-unifi-admin'),"
+                f"  @('{esc(marker_pub)}','__PUBLIC__')"
+                f")){{"
+                f"  $threw=$false; try{{ [void](Get-ValidatedPublicKey $case[0] $case[1]) }}catch{{ $threw=$true }};"
+                f"  if(-not $threw){{ throw ('Accepted invalid pubkey: ' + $case[0]) }}"
+                f"}};"
+                f"Write-Output 'PUBKEY_OK'"
+            )
+            proc = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("PUBKEY_OK", proc.stdout)
+
+        src = (ROOT / "Opal-Access.ps1").read_text(encoding="utf8")
+        self.assertGreaterEqual(src.count('Get-ValidatedPublicKey "$dir\\opal.pub" $keyComment'), 2)
+        self.assertIn("grep -Fc ' __PUBLIC__'", src)
+        self.assertIn("grep -Fv ' __PUBLIC__'", src)
+
+    def test_uninstall_snapshot_preservation_markers(self):
+        src = (ROOT / "Install-OpalService.ps1").read_text(encoding="utf8")
+        self.assertIn("PREINSTALL_SNAPSHOT_REMOVED", src)
+        self.assertIn("UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED", src)
+        self.assertIn("_restore_warn=0", src)
+        self.assertIn("_leftover=0", src)
+
 
 if __name__ == "__main__":
     unittest.main()

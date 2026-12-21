@@ -9,6 +9,8 @@ Ce document définit le protocole de qualification sur le routeur **GL.iNet Opal
 ## 1. Prérequis et garde-fous
 
 ### 1.1 Validation hors ligne préalable (bloquant)
+Prérequis hors ligne : **Python >= 3.9**, `python -m pip install cryptography`, `python -m pip install --target .deps "lupa==2.9"`, `refs\openUF\openuf\inflate.lua` (issu de [yesrab/openUF](https://github.com/yesrab/openUF) au commit `21505ccca65862301915c084b91b7e8078691d45`), ainsi que **Node.js** et **Git Bash** pour les contrôles JS/shell.
+
 Exécuter les suites hors ligne depuis la racine du dépôt sur le poste Windows :
 
 ```powershell
@@ -19,12 +21,13 @@ python -B -c "import sys; from pathlib import Path; sys.path.insert(0, '.deps');
 
 Critère **GO** :
 - `Preflight.ps1 -SelfTest` affiche `OK - 9 tests locaux, aucun acces reseau.`
-- `test_agent.py` passe **100 %** (cryptographie AES-128-CBC/GCM, filtres garde-fous, `wifi_sync`, `port_sync`, rendu ES5 LuCI dans Node.js, validation syntaxique PowerShell/`bash -n` de `Install-OpalService.ps1` et `Opal-Access.ps1`, validité JSON d'`opal.local.json.example`).
-- `test_travel.lua` affiche `OK - 42 passive travel cases`.
+- `test_agent.py` passe **100 %** (`Ran 37+ tests ... OK`, 0 skipped : cryptographie AES-128-CBC/GCM, filtres garde-fous, `wifi_sync`, `port_sync`, rendu ES5 LuCI dans Node.js, validation syntaxique PowerShell/`bash -n` et validateurs hors ligne d'`Install-OpalService.ps1` et `Opal-Access.ps1`, validité JSON d'`opal.local.json.example`).
+- `test_travel.lua` affiche `OK - 42 passive travel cases, Lua 5.1`.
 
 ### 1.2 Accès filaire LAN de secours et pré-vérification réseau
 - [ ] Poste Windows connecté en **Ethernet direct** sur un port LAN de l'Opal (ex. `192.168.8.100` → `192.168.8.1`), sans tunnel VPN actif interceptant `192.168.8.0/24`.
-- [ ] Fichier local `opal.local.json` renseigné à partir de `opal.local.json.example`.
+- [ ] Fichier local `opal.local.json` renseigné à partir de `opal.local.json.example` (lu uniquement par `Install-OpalService.ps1` et `Opal-Access.ps1` ; `Preflight.ps1` teste directement `192.168.8.0/24 → 192.168.8.1` et `verify_backup.py` prend l'archive en argument). Topologie par défaut supportée : `192.168.8.0/24` (LAN Opal), `10.0.0.0/24` (LAN maison), `192.168.0.0/16` bloqué en inter-VLAN dans `wifi_sync.lua` (non réécrits par `opal.local.json`).
+- [ ] Serveur WireGuard et règle pare-feu `8080/TCP` déjà configurés côté passerelle UniFi (zéro modification côté UniFi durant la qualification).
 - [ ] Exécuter le contrôle de route locale (sans connexion SSH ni trafic contrôleur) :
   ```powershell
   .\Preflight.ps1
@@ -38,11 +41,18 @@ Critère **GO** :
 - [ ] Garder l'interface Web GL.iNet (`http://192.168.8.1/`) et LuCI (`http://192.168.8.1:8080/cgi-bin/luci/`) accessibles sur le poste de secours.
 
 ### 1.3 Dépendance `inflate.lua` (dossier `refs/` ignoré par Git)
-- [ ] Vérifier la présence locale de `refs\openUF\openuf\inflate.lua` (ou du repli `inflate.lua` à la racine du dépôt) :
+- [ ] Télécharger `openuf/inflate.lua` depuis [yesrab/openUF](https://github.com/yesrab/openUF) au commit `21505ccca65862301915c084b91b7e8078691d45` (git blob `37ae19d4f9df63e1ef343a34c9100189b7ede01b`) :
+  ```powershell
+  New-Item -ItemType Directory -Force -Path .\refs\openUF\openuf | Out-Null
+  Invoke-WebRequest `
+    -Uri "https://raw.githubusercontent.com/yesrab/openUF/21505ccca65862301915c084b91b7e8078691d45/openuf/inflate.lua" `
+    -OutFile ".\refs\openUF\openuf\inflate.lua"
+  ```
+- [ ] Vérifier la présence locale de `refs\openUF\openuf\inflate.lua` (requis par `test_agent.py` ; le repli `inflate.lua` à la racine du dépôt ne concerne que l'installateur) :
   ```powershell
   Test-Path -LiteralPath .\refs\openUF\openuf\inflate.lua -PathType Leaf
   ```
-  `Install-OpalService.ps1 -Mode Install` refuse de démarrer si ce fichier est absent ou vide.
+  `Install-OpalService.ps1 -Mode Install` refuse de démarrer si ce fichier est absent ou vide. Note : lors d'une réinstallation, `controller_ip` et `wlan_id` déjà présents dans `/etc/config/opal_unifi` sont conservés.
 
 ---
 
@@ -125,7 +135,7 @@ Simuler une panne réversible du tunnel WireGuard (sans modifier durablement `wg
 - [ ] **DHCP** : un client obtient une adresse dans `192.168.<100+vid>.100-199`.
 - [ ] **DNS** : résolution DNS opérationnelle via l'Opal (règle `Allow-unifi_v*-DNS`, port `53`).
 - [ ] **Isolation** : trafic vers `192.168.8.1` (Opal), `10.0.0.1` (maison) et les autres VLANs `192.168.0.0/16` **rejeté** (`REJECT`).
-- [ ] **Fail-closed WAN** : le routage en table `1001` renvoie `blackhole` tant que `wgclient1` est coupé (aucune fuite WAN en clair) et reprend automatiquement dès le rétablissement du tunnel.
+- [ ] **Fail-closed WAN** : le routage des clients VLAN (`rt_unifi_v*` vers table `1001`, distinct du transport de l'agent `opal_run.lua` qui peut basculer sur le LAN/route principale en mode `auto`) s'appuie sur le `blackhole default proto static metric 254` de la table `1001` GL.iNet tant que `wgclient1` est coupé (aucune fuite WAN en clair ; `fwd_*_wan` reste présent en repli uniquement si WireGuard est désactivé) et reprend automatiquement dès le rétablissement du tunnel.
 - [ ] **Diagnostic LuCI** : la section *Travel & WireGuard Diagnostics* reflète honnêtement l'état dégradé (`WG Down` / `VPN Down` / `Stale`) sans afficher `Healthy`.
 - **NO-GO** : accès possible à `192.168.8.1` ou `10.0.0.0/24` depuis un VLAN isolé, fuite WAN en clair, ou perte de `br-lan` / `dnsmasq` / `uhttpd`.
 
@@ -141,14 +151,15 @@ Simuler une panne réversible du tunnel WireGuard (sans modifier durablement `wg
 
 ## 4. Procédure de retour arrière (Rollback)
 
-### 4.1 Rollback normal via `Install-OpalService.ps1 -Mode Uninstall`
+### 4.1 Rollback *best-effort* via `Install-OpalService.ps1 -Mode Uninstall`
+`-Mode Uninstall` constitue une tentative *best-effort* de restauration UCI assortie de contrôles post-désinstallation obligatoires ; la sauvegarde LuCI complète (section 4.2) reste la référence de rollback.
 1. Exécuter depuis le poste Windows sur le LAN direct :
    ```powershell
    .\Install-OpalService.ps1 -Mode Uninstall
    ```
-   Critère **GO** : présence de `OPAL_LAN_OK`, `BEFORE_OK`, `UNINSTALLED_OK`, `AFTER_OK`, code retour `0`.
+   Critère **GO** : présence de `OPAL_LAN_OK`, `BEFORE_OK`, `PREINSTALL_SNAPSHOT_REMOVED` (ou `UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED` si un avertissement ou une section UCI résiduelle a imposé de conserver `/etc/opal-unifi/preinstall-uci`), `UNINSTALLED_OK`, `AFTER_OK`, code retour `0`.
 2. Vérifications post-désinstallation obligatoires :
-   - **Processus et fichiers** : `pgrep -f '/usr/lib/opal-unifi/opal_run.lua'` vide ; `/usr/lib/opal-unifi`, `/etc/opal-unifi`, `/etc/config/opal_unifi`, `/etc/init.d/opal-unifi`, `/etc/hotplug.d/iface/99-opal-unifi` et les fichiers LuCI `opal_unifi` supprimés.
+   - **Processus et fichiers** : `pgrep -f '/usr/lib/opal-unifi/opal_run.lua'` vide ; `/usr/lib/opal-unifi`, `/etc/config/opal_unifi`, `/etc/init.d/opal-unifi`, `/etc/hotplug.d/iface/99-opal-unifi` et les fichiers LuCI `opal_unifi` supprimés (`/etc/opal-unifi` supprimé uniquement si `PREINSTALL_SNAPSHOT_REMOVED`).
    - **Suppression effective de toutes les VAP suffixées** :
      ```sh
      uci show wireless | grep 'unifi_v'
