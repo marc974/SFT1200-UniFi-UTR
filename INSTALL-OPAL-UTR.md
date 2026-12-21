@@ -30,24 +30,34 @@ Pour respecter la promesse **zéro modification côté UniFi** lors du déploiem
      -OutFile ".\refs\openUF\openuf\inflate.lua"
    ```
    *(Le chemin exact `refs\openUF\openuf\inflate.lua` est requis par `test_agent.py` ; le repli `inflate.lua` à la racine du dépôt ne concerne que l'installateur `Install-OpalService.ps1`.)*
-2. **Préparer le dossier SSH local et la clé dédiée** (hors du dépôt, avec ACL Windows restreintes à l'utilisateur courant) :
+2. **Préparer le dossier SSH local et la clé dédiée** (hors du dépôt, avec ACL Windows restreintes à l'utilisateur courant, vérifiées via `icacls "$sshDir"`) :
    ```powershell
    $sshDir = "$env:LOCALAPPDATA\SFT1200-UniFi-UTR\SSH"
    New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
+   icacls "$sshDir"
 
-   # Générer une clé RSA 3072 sans passphrase (requis par BatchMode=yes)
-   ssh-keygen -t rsa -b 3072 -N "" -C "opal-unifi-admin" -f "$sshDir\opal"
+   # Générer une clé RSA 3072 sans passphrase (portable Windows PowerShell 5.1 & PS 7 :
+   # appuyer deux fois sur Entrée aux invites de passphrase — requis par BatchMode=yes)
+   ssh-keygen -t rsa -b 3072 -C "opal-unifi-admin" -f "$sshDir\opal"
 
    # Extraire client_key_pin (format SHA256:... pour opal.local.json)
    ssh-keygen -lf "$sshDir\opal.pub"
 
-   # Récupérer la clé hôte Dropbear, vérifier son empreinte face à verify_backup.py,
-   # puis écrire known_hosts UNIQUEMENT après concordance exacte :
+   # Récupérer la clé hôte Dropbear et n'écrire known_hosts qu'après concordance
+   # automatique et fail-closed de l'empreinte SHA256:... avec verify_backup.py :
+   $backupPath  = "C:\chemin\vers\backup-GL-SFT1200.tar.gz"
+   $expectedPin = (python -B verify_backup.py $backupPath).Trim()
+   if (-not $expectedPin.StartsWith('SHA256:')) { throw "Format d'empreinte inattendu : $expectedPin" }
+
    $tmpScan = "$sshDir\host_scan.tmp"
-   ssh-keyscan -t ssh-rsa 192.168.8.1 | Set-Content -Encoding ascii $tmpScan
-   ssh-keygen -lf $tmpScan
-   # Comparer l'empreinte SHA256:... ci-dessus avec : python -B verify_backup.py <backup.tar.gz>
-   # Uniquement en cas de concordance exacte :
+   $scanLines = @(ssh-keyscan -t ssh-rsa 192.168.8.1 2>$null | Where-Object { $_ -and $_ -notmatch '^\s*#' })
+   if ($scanLines.Count -ne 1) { throw "1 ligne ssh-rsa attendue, recu $($scanLines.Count)" }
+   Set-Content -Encoding ascii -Path $tmpScan -Value $scanLines[0]
+   $scannedPin = ((ssh-keygen.exe -lf $tmpScan) -split '\s+')[1]
+   if ($scannedPin -cne $expectedPin) {
+       Remove-Item -Force -ErrorAction SilentlyContinue $tmpScan
+       throw "Ecart d'empreinte hote : scan=$scannedPin attendu=$expectedPin"
+   }
    Move-Item -Force $tmpScan "$sshDir\known_hosts"
    ```
    - *Distinction importante* : `host_key_pin` contient l'empreinte `SHA256:...`, alors que `known_hosts` contient la ligne OpenSSH complète (`192.168.8.1 ssh-rsa AAAA...`).
@@ -88,6 +98,7 @@ python -B -c "import sys; from pathlib import Path; sys.path.insert(0, '.deps');
 # 5. Vérifier que le service tourne et envoie des heartbeats
 .\Install-OpalService.ps1 -Mode Status
 ```
+*(Les modes `Install` et `Status` exécutent aussi un contrôle lecture seule sur la table `1001` GL.iNet : `TABLE1001_BLACKHOLE_OK`, ou `TABLE1001_BLACKHOLE_MISSING_WARN` accompagné d'un avertissement PowerShell si `blackhole default` est absente.)*
 
 ### Fichiers installés sur l'Opal
 | Chemin sur l'Opal | Rôle |
@@ -151,4 +162,9 @@ python -B -c "import sys; from pathlib import Path; sys.path.insert(0, '.deps');
 .\Install-OpalService.ps1 -Mode Uninstall
 ```
 
-Cette commande arrête et désactive `opal-unifi`, supprime tous les objets `unifi_v*` / `sw_unifi_v*` / `rt_unifi_v*`, le service `procd`, le hook `hotplug.d`, `/usr/lib/opal-unifi`, `/etc/config/opal_unifi` et la page LuCI, et effectue une **tentative *best-effort* de restauration UCI** (`network.vlan_lan.ports` et `wireless.default_radio0/1` depuis `/etc/opal-unifi/preinstall-uci/`) sans toucher au WAN, au LAN principal ni à GL.iNet. Si la restauration est propre et sans résidu UCI, `/etc/opal-unifi` est supprimé (`PREINSTALL_SNAPSHOT_REMOVED`) ; sinon `/etc/opal-unifi/preinstall-uci` est conservé (`UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED`). Exécuter les vérifications post-désinstallation obligatoires décrites dans [QUALIFICATION-OPAL-V2.md](QUALIFICATION-OPAL-V2.md) ; la sauvegarde LuCI complète reste la référence de rollback. Retirer ensuite l'appareil via **Remove** dans UniFi Devices (et `.\Opal-Access.ps1 -Mode Remove` si souhaité pour révoquer la clé SSH dédiée).
+Cette commande arrête et désactive `opal-unifi`, supprime tous les objets `unifi_v*` / `sw_unifi_v*` / `rt_unifi_v*`, le service `procd`, le hook `hotplug.d`, `/usr/lib/opal-unifi`, `/etc/config/opal_unifi` et la page LuCI, rejoue `/etc/opal-unifi/preinstall-uci/` (`network.vlan_lan.ports` et `wireless.default_radio0/1`) sans toucher au WAN, au LAN principal ni à GL.iNet, puis vérifie les valeurs restaurées après `uci commit` selon **3 issues strictement distinctes** :
+1. **Désinstallation complète vérifiée** (`AFTER_OK`, `PREINSTALL_SNAPSHOT_REMOVED`, `UNINSTALLED_OK`, code `0`) : `/etc/opal-unifi` est supprimé.
+2. **Désinstallation partielle** (`AFTER_OK`, `UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED`, **sans** `UNINSTALLED_OK`, code `34`) : PowerShell lève une erreur explicite et conserve `/etc/opal-unifi/preinstall-uci` pour inspection ou restauration manuelle.
+3. **Échec nécessitant restauration manuelle** (`exit 30` avant, `STILL_RUNNING` + `UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED` `exit 33`, ou `UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED` `exit 31`).
+
+Exécuter les vérifications post-désinstallation obligatoires décrites dans [QUALIFICATION-OPAL-V2.md](QUALIFICATION-OPAL-V2.md) ; la sauvegarde LuCI complète reste la référence de rollback. Retirer ensuite l'appareil via **Remove** dans UniFi Devices (et `.\Opal-Access.ps1 -Mode Remove` si souhaité pour révoquer la clé SSH dédiée).

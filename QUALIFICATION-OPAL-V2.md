@@ -21,7 +21,7 @@ python -B -c "import sys; from pathlib import Path; sys.path.insert(0, '.deps');
 
 Critère **GO** :
 - `Preflight.ps1 -SelfTest` affiche `OK - 9 tests locaux, aucun acces reseau.`
-- `test_agent.py` passe **100 %** (`Ran 37+ tests ... OK`, 0 skipped : cryptographie AES-128-CBC/GCM, filtres garde-fous, `wifi_sync`, `port_sync`, rendu ES5 LuCI dans Node.js, validation syntaxique PowerShell/`bash -n` et validateurs hors ligne d'`Install-OpalService.ps1` et `Opal-Access.ps1`, validité JSON d'`opal.local.json.example`).
+- `test_agent.py` passe **100 %** (`Ran 48 tests ... OK`, 0 skipped : cryptographie AES-128-CBC/GCM, filtres garde-fous, `wifi_sync`, `port_sync`, rendu ES5 LuCI dans Node.js, validation syntaxique PowerShell/`bash -n`, validateurs et simulations hors ligne d'`Install-OpalService.ps1` et `Opal-Access.ps1`, validité JSON d'`opal.local.json.example`).
 - `test_travel.lua` affiche `OK - 42 passive travel cases, Lua 5.1`.
 
 ### 1.2 Accès filaire LAN de secours et pré-vérification réseau
@@ -85,7 +85,7 @@ Aucune modification ne doit être appliquée tant que la sauvegarde n'est pas ar
    ```powershell
    .\Install-OpalService.ps1 -Mode Install
    ```
-   Critère **GO** : présence des marqueurs `OPAL_LAN_OK`, `BEFORE_OK`, `SERVICE_PID=<pid>`, `ENABLED=/etc/rc.d/S99opal-unifi`, `LUCI_INSTALLED=yes`, `HOTPLUG_INSTALLED=yes`, `AFTER_OK`, code retour `0`.
+   Critère **GO** : présence des marqueurs `OPAL_LAN_OK`, `BEFORE_OK`, `SERVICE_PID=<pid>`, `ENABLED=/etc/rc.d/S99opal-unifi`, `LUCI_INSTALLED=yes`, `HOTPLUG_INSTALLED=yes`, `TABLE1001_BLACKHOLE_OK` (si `TABLE1001_BLACKHOLE_MISSING_WARN` apparaît avec un avertissement PowerShell, vérifier la table `1001` GL.iNet avant de conclure au fail-closed), `AFTER_OK`, code retour `0`.
 2. Vérifier le statut et les journaux expurgés :
    ```powershell
    .\Install-OpalService.ps1 -Mode Status
@@ -135,7 +135,7 @@ Simuler une panne réversible du tunnel WireGuard (sans modifier durablement `wg
 - [ ] **DHCP** : un client obtient une adresse dans `192.168.<100+vid>.100-199`.
 - [ ] **DNS** : résolution DNS opérationnelle via l'Opal (règle `Allow-unifi_v*-DNS`, port `53`).
 - [ ] **Isolation** : trafic vers `192.168.8.1` (Opal), `10.0.0.1` (maison) et les autres VLANs `192.168.0.0/16` **rejeté** (`REJECT`).
-- [ ] **Fail-closed WAN** : le routage des clients VLAN (`rt_unifi_v*` vers table `1001`, distinct du transport de l'agent `opal_run.lua` qui peut basculer sur le LAN/route principale en mode `auto`) s'appuie sur le `blackhole default proto static metric 254` de la table `1001` GL.iNet tant que `wgclient1` est coupé (aucune fuite WAN en clair ; `fwd_*_wan` reste présent en repli uniquement si WireGuard est désactivé) et reprend automatiquement dès le rétablissement du tunnel.
+- [ ] **Fail-closed WAN** : le routage des clients VLAN (`rt_unifi_v*` vers table `1001`, distinct du transport de l'agent `opal_run.lua` qui peut basculer sur le LAN/route principale en mode `auto`) s'appuie sur le `blackhole default proto static metric 254` de la table `1001` GL.iNet (vérifié automatiquement par `Install-OpalService.ps1 -Mode Install` et `-Mode Status` via `TABLE1001_BLACKHOLE_OK` / `TABLE1001_BLACKHOLE_MISSING_WARN`) tant que `wgclient1` est coupé (aucune fuite WAN en clair ; `fwd_*_wan` reste présent en repli uniquement si WireGuard est désactivé) et reprend automatiquement dès le rétablissement du tunnel.
 - [ ] **Diagnostic LuCI** : la section *Travel & WireGuard Diagnostics* reflète honnêtement l'état dégradé (`WG Down` / `VPN Down` / `Stale`) sans afficher `Healthy`.
 - **NO-GO** : accès possible à `192.168.8.1` ou `10.0.0.0/24` depuis un VLAN isolé, fuite WAN en clair, ou perte de `br-lan` / `dnsmasq` / `uhttpd`.
 
@@ -157,7 +157,9 @@ Simuler une panne réversible du tunnel WireGuard (sans modifier durablement `wg
    ```powershell
    .\Install-OpalService.ps1 -Mode Uninstall
    ```
-   Critère **GO** : présence de `OPAL_LAN_OK`, `BEFORE_OK`, `PREINSTALL_SNAPSHOT_REMOVED` (ou `UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED` si un avertissement ou une section UCI résiduelle a imposé de conserver `/etc/opal-unifi/preinstall-uci`), `UNINSTALLED_OK`, `AFTER_OK`, code retour `0`.
+   Critère **GO** (issue 1 sur 3, strictement exclusive) : présence de `OPAL_LAN_OK`, `BEFORE_OK`, `AFTER_OK`, `PREINSTALL_SNAPSHOT_REMOVED`, `UNINSTALLED_OK`, code retour `0`.
+   - **Issue 2 — Désinstallation partielle (`exit 34`)** : `AFTER_OK` + `UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED` (**sans** `UNINSTALLED_OK`), PowerShell lève une erreur explicite et `/etc/opal-unifi/preinstall-uci` est conservé → vérifier UCI manuellement ou appliquer la section 4.2.
+   - **Issue 3 — Échec (`exit 30` / `31` / `33`)** : `check_router` en échec (`exit 30` avant ou `UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED` `exit 31` après) ou processus encore actif (`STILL_RUNNING` + `UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED` `exit 33`) → appliquer immédiatement la section 4.2.
 2. Vérifications post-désinstallation obligatoires :
    - **Processus et fichiers** : `pgrep -f '/usr/lib/opal-unifi/opal_run.lua'` vide ; `/usr/lib/opal-unifi`, `/etc/config/opal_unifi`, `/etc/init.d/opal-unifi`, `/etc/hotplug.d/iface/99-opal-unifi` et les fichiers LuCI `opal_unifi` supprimés (`/etc/opal-unifi` supprimé uniquement si `PREINSTALL_SNAPSHOT_REMOVED`).
    - **Suppression effective de toutes les VAP suffixées** :

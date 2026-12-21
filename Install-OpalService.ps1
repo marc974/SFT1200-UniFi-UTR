@@ -76,6 +76,14 @@ check_router() {
     iptables -t nat -S POSTROUTING | grep -q 'MASQUERADE\|zone_wan_postrouting' || return 1
     return 0
 }
+
+check_table1001_blackhole() {
+    if ip -4 route show table 1001 2>/dev/null | grep -q '^blackhole default'; then
+        echo TABLE1001_BLACKHOLE_OK
+    else
+        echo TABLE1001_BLACKHOLE_MISSING_WARN
+    fi
+}
 '@
 $header = $header.
     Replace('__LAN_SOURCE_IP__', $lanSourceIp).
@@ -284,6 +292,7 @@ echo "SERVICE_PID=$PID"
 echo "ENABLED=$(ls /etc/rc.d/S99opal-unifi 2>/dev/null || echo missing)"
 echo "LUCI_INSTALLED=$(test -f /usr/lib/lua/luci/controller/opal_unifi.lua && echo yes || echo no)"
 echo "HOTPLUG_INSTALLED=$(test -x /etc/hotplug.d/iface/99-opal-unifi && echo yes || echo no)"
+check_table1001_blackhole
 check_router || exit 31
 echo AFTER_OK
 '@)
@@ -295,6 +304,7 @@ echo "ENABLED=$(ls /etc/rc.d/S99opal-unifi 2>/dev/null || echo disabled)"
 echo "UCI_ENABLED=$(uci -q get opal_unifi.main.enabled || echo unset)"
 echo "PROFILE=$(uci -q get opal_unifi.main.profile || echo unset)"
 echo "STATE_FILE=$(test -f /etc/opal-unifi/state.json && echo present || echo absent)"
+check_table1001_blackhole
 logread | grep -E 'TICK=|WAIT_ROUTE=|STATE_|opal-unifi' | tail -n 15 || true
 '@)
 }
@@ -317,14 +327,17 @@ if [ -x /etc/init.d/opal-unifi ]; then
     /etc/init.d/opal-unifi disable || true
 fi
 _restore_warn=0
+EXPECTED_LAN_PORTS=''
 if [ -f /etc/opal-unifi/preinstall-uci/vlan_lan_ports ]; then
     ORIG_LAN_PORTS=$(cat /etc/opal-unifi/preinstall-uci/vlan_lan_ports 2>/dev/null || true)
     if [ -n "$ORIG_LAN_PORTS" ]; then
+        EXPECTED_LAN_PORTS="$ORIG_LAN_PORTS"
         uci set "network.vlan_lan.ports=$ORIG_LAN_PORTS" || _restore_warn=1
     else
         _restore_warn=1
     fi
 else
+    EXPECTED_LAN_PORTS='1 2 5t'
     uci set network.vlan_lan.ports='1 2 5t' || _restore_warn=1
 fi
 for sec in default_radio0 default_radio1; do
@@ -347,13 +360,16 @@ for sec in default_radio0 default_radio1; do
     fi
 done
 # Delete every matching UCI section idempotently. Under set -eu a failing
-# "uci show" or a delete on an already-absent section must not abort the
-# uninstall halfway: a missing package, a missing section and a failed
-# delete are all tolerated and the cleanup continues.
+# "uci show" must set _restore_warn=1 so a read error never masquerades as
+# "zero leftovers".
 cleanup_uci_sections() {
     _pkg=$1
     _pat=$2
-    for _s in $({ uci show "$_pkg" 2>/dev/null || true; } | sed -n "$_pat"); do
+    if ! _dump=$(uci show "$_pkg" 2>/dev/null); then
+        _restore_warn=1
+        return 0
+    fi
+    for _s in $(printf '%s\n' "$_dump" | sed -n "$_pat"); do
         uci -q delete "$_pkg.$_s" || _restore_warn=1
     done
 }
@@ -361,8 +377,8 @@ cleanup_uci_sections network 's/^network\.\(sw_unifi_v[0-9][0-9]*\|unifi_v[0-9][
 cleanup_uci_sections dhcp 's/^dhcp\.\(unifi_v[0-9][0-9]*\)=.*/\1/p'
 cleanup_uci_sections firewall 's/^firewall\.\([a-z_]*unifi_v[0-9][0-9]*[a-z_]*\)=.*/\1/p'
 cleanup_uci_sections wireless 's/^wireless\.\(unifi_v[0-9][0-9]*_r[01]\)=.*/\1/p; s/^wireless\.\(unifi_v[0-9][0-9]*_r[01]_[0-9][0-9]*\)=.*/\1/p'
-# Commits and reloads are best-effort: their failure must not stop the
-# remaining cleanup or the final hard checks below.
+# Commits and reloads are best-effort: their failure sets _restore_warn=1
+# without stopping the remaining cleanup or the final hard checks below.
 uci commit network || _restore_warn=1
 uci commit dhcp || _restore_warn=1
 uci commit firewall || _restore_warn=1
@@ -372,29 +388,70 @@ uci commit wireless || _restore_warn=1
 /etc/init.d/firewall reload || _restore_warn=1
 wifi reload || _restore_warn=1
 _leftover=0
-for _chk in \
-    "$({ uci show network 2>/dev/null || true; } | sed -n 's/^network\.\(sw_unifi_v[0-9][0-9]*\|unifi_v[0-9][0-9]*\|rt_unifi_v[0-9][0-9]*\)=.*/\1/p')" \
-    "$({ uci show dhcp 2>/dev/null || true; } | sed -n 's/^dhcp\.\(unifi_v[0-9][0-9]*\)=.*/\1/p')" \
-    "$({ uci show firewall 2>/dev/null || true; } | sed -n 's/^firewall\.\([a-z_]*unifi_v[0-9][0-9]*[a-z_]*\)=.*/\1/p')" \
-    "$({ uci show wireless 2>/dev/null || true; } | sed -n 's/^wireless\.\(unifi_v[0-9][0-9]*_r[01]\)=.*/\1/p; s/^wireless\.\(unifi_v[0-9][0-9]*_r[01]_[0-9][0-9]*\)=.*/\1/p')"; do
-    if [ -n "$_chk" ]; then
+check_uci_leftovers() {
+    _pkg=$1
+    _pat=$2
+    if ! _dump=$(uci show "$_pkg" 2>/dev/null); then
+        _restore_warn=1
+        return 0
+    fi
+    _rem=$(printf '%s\n' "$_dump" | sed -n "$_pat")
+    if [ -n "$_rem" ]; then
         _leftover=1
+    fi
+}
+check_uci_leftovers network 's/^network\.\(sw_unifi_v[0-9][0-9]*\|unifi_v[0-9][0-9]*\|rt_unifi_v[0-9][0-9]*\)=.*/\1/p'
+check_uci_leftovers dhcp 's/^dhcp\.\(unifi_v[0-9][0-9]*\)=.*/\1/p'
+check_uci_leftovers firewall 's/^firewall\.\([a-z_]*unifi_v[0-9][0-9]*[a-z_]*\)=.*/\1/p'
+check_uci_leftovers wireless 's/^wireless\.\(unifi_v[0-9][0-9]*_r[01]\)=.*/\1/p; s/^wireless\.\(unifi_v[0-9][0-9]*_r[01]_[0-9][0-9]*\)=.*/\1/p'
+if [ -n "$EXPECTED_LAN_PORTS" ]; then
+    _cur_ports=$(uci -q get network.vlan_lan.ports 2>/dev/null || true)
+    if [ "$_cur_ports" != "$EXPECTED_LAN_PORTS" ]; then
+        _restore_warn=1
+    fi
+else
+    _restore_warn=1
+fi
+for sec in default_radio0 default_radio1; do
+    if [ -f "/etc/opal-unifi/preinstall-uci/$sec.uci" ]; then
+        while IFS= read -r line; do
+            case "$line" in
+                wireless."$sec".*=*)
+                    k=${line%%=*}
+                    v=${line#*=}
+                    v=$(printf '%s' "$v" | sed "s/^'//; s/'$//")
+                    _cur=$(uci -q get "$k" 2>/dev/null || true)
+                    if [ "$_cur" != "$v" ]; then
+                        _restore_warn=1
+                    fi
+                    ;;
+            esac
+        done < "/etc/opal-unifi/preinstall-uci/$sec.uci"
     fi
 done
 rm -rf /etc/init.d/opal-unifi /etc/hotplug.d/iface/99-opal-unifi /usr/lib/opal-unifi /etc/config/opal_unifi /tmp/opal-unifi-status.json /usr/lib/lua/luci/controller/opal_unifi.lua /usr/lib/lua/luci/model/cbi/opal_unifi.lua /usr/lib/lua/luci/view/opal_unifi /tmp/luci-indexcache /tmp/luci-modulecache/*
+sleep 1
+PID=$(pgrep -f '/usr/lib/opal-unifi/opal_run.lua' || true)
+if [ -n "$PID" ]; then
+    echo STILL_RUNNING
+    echo UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED
+    exit 33
+fi
+if ! check_router; then
+    echo UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED
+    exit 31
+fi
+echo AFTER_OK
 if [ "$_restore_warn" = "0" ] && [ "$_leftover" = "0" ]; then
     rm -rf /etc/opal-unifi
     echo PREINSTALL_SNAPSHOT_REMOVED
+    echo UNINSTALLED_OK
+    exit 0
 else
     rm -f /etc/opal-unifi/state.json /etc/opal-unifi/state.json.tmp
     echo UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED
+    exit 34
 fi
-sleep 1
-PID=$(pgrep -f '/usr/lib/opal-unifi/opal_run.lua' || true)
-test -z "$PID" || { echo STILL_RUNNING; exit 33; }
-echo UNINSTALLED_OK
-check_router || exit 31
-echo AFTER_OK
 '@)
 }
 
@@ -402,4 +459,10 @@ $script = $sb.ToString().Replace("`r", "")
 $out = $script | ssh.exe @sshOpts ("root@" + $opalLanIp) "tr -d '\015' | sh -s"
 $code = $LASTEXITCODE
 $out
+if ($Mode -in @('Install','Status') -and $out -contains 'TABLE1001_BLACKHOLE_MISSING_WARN') {
+    Write-Warning "GL.iNet table 1001 'blackhole default' route was not detected. Isolated VLAN fail-closed behavior cannot be guaranteed until table 1001 has a blackhole default route."
+}
+if ($Mode -eq 'Uninstall' -and $code -eq 34) {
+    throw "Partial uninstall (exit 34): some UCI settings could not be restored or verified cleanly. '/etc/opal-unifi/preinstall-uci' has been preserved on the router; inspect UCI or restore your verified LuCI backup."
+}
 if ($code -ne 0 -or $out -notcontains 'OPAL_LAN_OK') { throw "SSH $Mode failed ($code)" }

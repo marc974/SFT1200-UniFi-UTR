@@ -33,6 +33,9 @@ function Assert-IPv4 {
 
 function Get-ValidatedPublicKey {
     param([string]$PubPath, [string]$ExpectedComment)
+    if ($ExpectedComment -match 'REPLACE_WITH_' -or $ExpectedComment -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
+        throw "Invalid expected comment '$ExpectedComment': must not contain 'REPLACE_WITH_' and must match ^[A-Za-z0-9][A-Za-z0-9._-]*$."
+    }
     if (-not (Test-Path -LiteralPath $PubPath -PathType Leaf)) {
         throw "Public key file not found: '$PubPath'."
     }
@@ -50,7 +53,6 @@ function Get-ValidatedPublicKey {
         '__PUBLIC__',
         '__BLOB__',
         '__KEY_COMMENT__',
-        '__KEY_COMMENT_BRE__',
         '__LAN_SOURCE_IP__',
         '__OPAL_LAN_IP__',
         '__CONTROLLER_IP__'
@@ -76,10 +78,9 @@ $keyComment   = if ([string]::IsNullOrWhiteSpace([string]$cfg.key_comment)) { 'o
 Assert-IPv4 $lanSourceIp 'lan_source_ip'
 Assert-IPv4 $opalLanIp 'opal_lan_ip'
 Assert-IPv4 $controllerIp 'controller_ip'
-if ($keyComment -match 'REPLACE_WITH_' -or $keyComment -cnotmatch '^[A-Za-z0-9._-]+$') {
-    throw "Invalid 'key_comment' in '$ConfigPath': must not contain 'REPLACE_WITH_' and must match ^[A-Za-z0-9._-]+$."
+if ($keyComment -match 'REPLACE_WITH_' -or $keyComment -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
+    throw "Invalid 'key_comment' in '$ConfigPath': must not contain 'REPLACE_WITH_' and must match ^[A-Za-z0-9][A-Za-z0-9._-]*$."
 }
-$keyCommentBre = $keyComment.Replace('.', '\.')
 
 if (((ssh-keygen.exe -lf "$dir\known_hosts") -split ' ')[1] -cne $pin) { throw 'Host pin mismatch' }
 if (((ssh-keygen.exe -lf "$dir\opal.pub") -split ' ')[1] -cne $clientPin) { throw 'Client key pin mismatch' }
@@ -121,7 +122,13 @@ f=/etc/dropbear/authorized_keys
 test ! -L "$f" || exit 23
 if test -e "$f"; then
     test -f "$f"
-    if grep -Fq '__KEY_COMMENT__' "$f" || grep -Fq '__BLOB__' "$f"; then echo DUPLICATE; exit 24; fi
+    dup=$(awk -v blob='__BLOB__' -v cmt='__KEY_COMMENT__' '
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        $NF == cmt { found=1 }
+        { for (i=1; i<=NF; i++) if ($i == blob) found=1 }
+        END { print (found ? 1 : 0) }
+    ' "$f")
+    if test "$dup" != "0"; then echo DUPLICATE; exit 24; fi
     echo EXISTING_FILE
     if test -s "$f" && test "$(tail -c 1 "$f" | wc -l)" -eq 0; then printf '\n' >> "$f"; fi
 else
@@ -130,13 +137,16 @@ fi
 cat >> "$f" <<'PUBLIC'
 no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty,command="set -- $SSH_CONNECTION; test x$1 = x__LAN_SOURCE_IP__ && test x$3 = x__OPAL_LAN_IP__ && tr -d '\015' | sh -s" __PUBLIC__
 PUBLIC
-grep -q ' __KEY_COMMENT_BRE__$' "$f"
+added=$(awk -v blob='__BLOB__' -v cmt='__KEY_COMMENT__' '
+    !/^[[:space:]]*#/ && NF>=3 && $(NF-2)=="ssh-rsa" && $(NF-1)==blob && $NF==cmt { c++ }
+    END { print c+0 }
+' "$f")
+test "$added" = "1"
 echo INSTALLED
 '@
     $payload = $payload.
         Replace('__LAN_SOURCE_IP__', $lanSourceIp).
         Replace('__OPAL_LAN_IP__', $opalLanIp).
-        Replace('__KEY_COMMENT_BRE__', $keyCommentBre).
         Replace('__KEY_COMMENT__', $keyComment).
         Replace('__PUBLIC__', $pubInfo.Line).
         Replace('__BLOB__', $pubInfo.Blob)
@@ -152,20 +162,30 @@ umask 077
 f=/etc/dropbear/authorized_keys
 test ! -L "$f" && test -f "$f" || exit 25
 before=$(wc -l < "$f")
-test "$(grep -c ' __KEY_COMMENT_BRE__$' "$f")" = 1
-test "$(grep -Fc ' __PUBLIC__' "$f")" = 1
+match_count=$(awk -v blob='__BLOB__' -v cmt='__KEY_COMMENT__' '
+    !/^[[:space:]]*#/ && NF>=3 && $(NF-2)=="ssh-rsa" && $(NF-1)==blob && $NF==cmt { c++ }
+    END { print c+0 }
+' "$f")
+test "$match_count" = "1" || exit 25
 tmp="${f}.tmp.$$"
 rm -f "$tmp"
-grep -Fv ' __PUBLIC__' "$f" > "$tmp" || true
+awk -v blob='__BLOB__' -v cmt='__KEY_COMMENT__' '
+    !/^[[:space:]]*#/ && NF>=3 && $(NF-2)=="ssh-rsa" && $(NF-1)==blob && $NF==cmt { next }
+    { print }
+' "$f" > "$tmp"
 after=$(wc -l < "$tmp")
-test "$after" -eq $((before - 1)) || { rm -f "$tmp"; exit 26; }
+remain_count=$(awk -v blob='__BLOB__' -v cmt='__KEY_COMMENT__' '
+    !/^[[:space:]]*#/ && NF>=3 && $(NF-2)=="ssh-rsa" && $(NF-1)==blob && $NF==cmt { c++ }
+    END { print c+0 }
+' "$tmp")
+test "$after" -eq $((before - 1)) && test "$remain_count" = "0" || { rm -f "$tmp"; exit 26; }
 chmod 600 "$tmp"
 mv "$tmp" "$f"
 echo REMOVED
 '@
     $payload = $payload.
-        Replace('__KEY_COMMENT_BRE__', $keyCommentBre).
-        Replace('__PUBLIC__', $pubInfo.Line)
+        Replace('__KEY_COMMENT__', $keyComment).
+        Replace('__BLOB__', $pubInfo.Blob)
 }
 
 if ($Mode -eq 'Inspect') {
@@ -182,11 +202,11 @@ netstat -uln | grep ':10001 ' || echo UDP_FREE
 iptables -S INPUT
 iptables -S zone_wan_input | grep -E '10001|reject|drop|established|REJECT|DROP|ACCEPT|zone_wan_src' || true
 iptables -S zone_wan_src_REJECT 2>/dev/null || true
-echo KEY_COUNT=$(grep -c ' __KEY_COMMENT_BRE__$' /etc/dropbear/authorized_keys)
+echo KEY_COUNT=$(awk -v cmt='__KEY_COMMENT__' '!/^[[:space:]]*#/ && NF>=3 && $(NF-2)=="ssh-rsa" && $NF==cmt {c++} END {print c+0}' /etc/dropbear/authorized_keys)
 '@
     $payload = $payload.
         Replace('__CONTROLLER_IP__', $controllerIp).
-        Replace('__KEY_COMMENT_BRE__', $keyCommentBre)
+        Replace('__KEY_COMMENT__', $keyComment)
 }
 
 $body = ($guard + "`n" + $payload + "`n").Replace("`r", '')

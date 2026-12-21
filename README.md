@@ -14,7 +14,7 @@ Turn a stock **GL.iNet Opal (GL-SFT1200)** (GL.iNet 4.8.3 / OpenWrt 18.06 — **
 - **Wi-Fi SSID & Isolated VLAN Synchronization**: parses UniFi `system_cfg` SSIDs and VLANs onto the SiFlower radios (`default_radio0/1` + suffixed `unifi_v<vid>_r[01]*` VAPs) while preserving GL.iNet's `sta1` repeater. Isolated VLANs (`unifi_v*`) are policy-routed into WireGuard (`rt_unifi_v*` at priority `5500` with `in` interface matching, ahead of GL `kmwan`'s priority `6000` rule), rely on GL.iNet table `1001`'s `blackhole default proto static metric 254` for fail-closed behavior (with `fwd_*_wan` present as a fallback only if WireGuard is disabled), and are isolated by firewall rules (`Block-unifi_v*-HomeLAN`, `Block-unifi_v*-OpalLAN`, `Block-unifi_v*-Private192`).
 - **Hardware 802.1Q Switch Port Synchronization (`switch0`)**: maps UniFi Port Manager native and tagged VLANs onto `LAN 1` (`swport 1`) and `LAN 2` (`swport 2`) on `sfax8_eswitch`, with **VLAN 1 native anti-lockout** (refuses any plan removing untagged VLAN 1 from both LAN ports) and automatic **VLAN 2 → 102 hardware remapping** to preserve `vlan_wan` (`swport 0` / `eth0.2`).
 - **LuCI Dashboard (`Services → UniFi UTR`)**: live status badges (`Healthy` / `Stale` / `WG Down` / `WG Unverified` / `VPN Down`), adoption/GCM state, active route, *Travel & WireGuard Diagnostics*, VAP and wired/wireless client counters, redacted logs, and Start/Stop/Restart controls.
-- **Best-Effort Reversible Uninstall**: `Install-OpalService.ps1 -Mode Uninstall` stops and removes all agent, hotplug, and LuCI files, cleans up `unifi_v*` / `sw_unifi_v*` / `rt_unifi_v*` UCI sections, and performs a **best-effort** restoration of the automatic `preinstall-uci` snapshot (`vlan_lan.ports`, `default_radio0`, `default_radio1`), preserving `/etc/opal-unifi/preinstall-uci` if any warning or leftover section is detected. Mandatory post-uninstall checks apply, and the full LuCI backup archive remains the authoritative rollback reference.
+- **Best-Effort Reversible Uninstall**: `Install-OpalService.ps1 -Mode Uninstall` stops and removes all agent, hotplug, and LuCI files, cleans up `unifi_v*` / `sw_unifi_v*` / `rt_unifi_v*` UCI sections, and performs a **best-effort** restoration of the automatic `preinstall-uci` snapshot (`vlan_lan.ports`, `default_radio0`, `default_radio1`) with post-commit verification and three mutually exclusive outcomes: complete (`PREINSTALL_SNAPSHOT_REMOVED` + `UNINSTALLED_OK`, exit `0`), partial (`UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED`, no `UNINSTALLED_OK`, exit `34`), or hard failure (`UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED`, exit `30`/`31`/`33`). Mandatory post-uninstall checks apply, and the full LuCI backup archive remains the authoritative rollback reference.
 
 ---
 
@@ -84,26 +84,35 @@ python -B verify_backup.py "C:\path\to\backup-GL-SFT1200.tar.gz"
 ```
 
 ### 4. Prepare Dedicated Local SSH Keys & `known_hosts`
-Create a dedicated local SSH directory outside the repository, restricted to your Windows user account (verify NTFS ACLs so no other local user has read access):
+Create a dedicated local SSH directory outside the repository, restricted to your Windows user account (check NTFS ACLs with `icacls "$sshDir"` so no other local user has read access):
 
 ```powershell
 $sshDir = "$env:LOCALAPPDATA\SFT1200-UniFi-UTR\SSH"
 New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
+icacls "$sshDir"
 
-# 1. Generate a passphrase-less RSA 3072 client key (required for BatchMode=yes)
-ssh-keygen -t rsa -b 3072 -N "" -C "opal-unifi-admin" -f "$sshDir\opal"
+# 1. Generate a passphrase-less RSA 3072 client key (portable across PS 5.1 & PS 7:
+#    press Enter twice when prompted for a passphrase — required for BatchMode=yes)
+ssh-keygen -t rsa -b 3072 -C "opal-unifi-admin" -f "$sshDir\opal"
 
 # 2. Extract client_key_pin (SHA256:... field for opal.local.json)
 ssh-keygen -lf "$sshDir\opal.pub"
 
-# 3. Fetch the Opal Dropbear host public key into a temporary file, verify its
-#    SHA256:... fingerprint against verify_backup.py, and write known_hosts ONLY
-#    after an exact match!
+# 3. Fetch the Opal Dropbear host public key and write known_hosts ONLY after an
+#    automatic, fail-closed SHA256:... fingerprint match against verify_backup.py
+$backupPath  = "C:\path\to\backup-GL-SFT1200.tar.gz"
+$expectedPin = (python -B verify_backup.py $backupPath).Trim()
+if (-not $expectedPin.StartsWith('SHA256:')) { throw "Unexpected pin format: $expectedPin" }
+
 $tmpScan = "$sshDir\host_scan.tmp"
-ssh-keyscan -t ssh-rsa 192.168.8.1 | Set-Content -Encoding ascii $tmpScan
-ssh-keygen -lf $tmpScan
-# Compare the SHA256:... output above with `python -B verify_backup.py <backup.tar.gz>`.
-# Only if they match character-for-character:
+$scanLines = @(ssh-keyscan -t ssh-rsa 192.168.8.1 2>$null | Where-Object { $_ -and $_ -notmatch '^\s*#' })
+if ($scanLines.Count -ne 1) { throw "Expected 1 ssh-rsa host key line, got $($scanLines.Count)" }
+Set-Content -Encoding ascii -Path $tmpScan -Value $scanLines[0]
+$scannedPin = ((ssh-keygen.exe -lf $tmpScan) -split '\s+')[1]
+if ($scannedPin -cne $expectedPin) {
+    Remove-Item -Force -ErrorAction SilentlyContinue $tmpScan
+    throw "Host key fingerprint mismatch: scanned=$scannedPin expected=$expectedPin"
+}
 Move-Item -Force $tmpScan "$sshDir\known_hosts"
 ```
 
@@ -151,7 +160,7 @@ python -B -c "import sys; from pathlib import Path; sys.path.insert(0, '.deps');
 
 Expected outputs:
 - `Preflight.ps1 -SelfTest` → `OK - 9 tests locaux, aucun acces reseau.`
-- `test_agent.py -v` → `Ran 37+ tests ... OK` (0 skipped when Node.js, Git Bash, and PowerShell are installed)
+- `test_agent.py -v` → `Ran 48 tests ... OK` (0 skipped when Node.js, Git Bash, and PowerShell are installed)
 - `test_travel.lua` → `OK - 42 passive travel cases, Lua 5.1`
 
 ### 7. Install Dedicated SSH Key & Deploy the Agent
@@ -167,6 +176,7 @@ Expected outputs:
 .\Install-OpalService.ps1 -Mode Install
 .\Install-OpalService.ps1 -Mode Status
 ```
+*(Both `-Mode Install` and `-Mode Status` run a read-only check on GL.iNet routing table `1001` and report `TABLE1001_BLACKHOLE_OK`, or `TABLE1001_BLACKHOLE_MISSING_WARN` with a PowerShell warning if `blackhole default` is absent.)*
 
 ### 8. Adopt in UniFi Network
 1. Open **UniFi Network → UniFi Devices** — the Opal appears as **`AC IW`** (`U7IW`, `6.8.2`, *Click to Adopt*).
@@ -178,7 +188,12 @@ Expected outputs:
 ```powershell
 .\Install-OpalService.ps1 -Mode Uninstall
 ```
-`-Mode Uninstall` stops the agent, removes all service/code/LuCI files and `unifi_v*` / `sw_unifi_v*` / `rt_unifi_v*` UCI sections, and performs a **best-effort** restoration of `/etc/opal-unifi/preinstall-uci` (`PREINSTALL_SNAPSHOT_REMOVED` when clean, or `UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED` if any warning or leftover UCI section remains). Always run the post-uninstall checks in [QUALIFICATION-OPAL-V2.md](QUALIFICATION-OPAL-V2.md); your verified LuCI backup archive remains the authoritative rollback reference. Then remove the device in UniFi Network (*UniFi Devices → Remove*), and optionally revoke the dedicated SSH key with `.\Opal-Access.ps1 -Mode Remove`.
+`-Mode Uninstall` stops the agent, removes all service/code/LuCI files and `unifi_v*` / `sw_unifi_v*` / `rt_unifi_v*` UCI sections, replays `/etc/opal-unifi/preinstall-uci`, and verifies post-commit UCI values with three strictly mutually exclusive outcomes:
+1. **Complete verified uninstall** (`AFTER_OK`, `PREINSTALL_SNAPSHOT_REMOVED`, `UNINSTALLED_OK`, exit `0`): `/etc/opal-unifi` is removed.
+2. **Partial uninstall** (`AFTER_OK`, `UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED`, **no** `UNINSTALLED_OK`, exit `34`): PowerShell throws an explicit error and preserves `/etc/opal-unifi/preinstall-uci` for manual inspection or rollback.
+3. **Failure requiring manual restore** (`exit 30` before, `STILL_RUNNING` + `UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED` `exit 33`, or `UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED` `exit 31`).
+
+Always run the post-uninstall checks in [QUALIFICATION-OPAL-V2.md](QUALIFICATION-OPAL-V2.md); your verified LuCI backup archive remains the authoritative rollback reference. Then remove the device in UniFi Network (*UniFi Devices → Remove*), and optionally revoke the dedicated SSH key with `.\Opal-Access.ps1 -Mode Remove`.
 
 ---
 

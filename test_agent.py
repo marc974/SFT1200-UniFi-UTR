@@ -1388,15 +1388,338 @@ class TestInstallScriptStatic(unittest.TestCase):
 
         src = (ROOT / "Opal-Access.ps1").read_text(encoding="utf8")
         self.assertGreaterEqual(src.count('Get-ValidatedPublicKey "$dir\\opal.pub" $keyComment'), 2)
-        self.assertIn("grep -Fc ' __PUBLIC__'", src)
-        self.assertIn("grep -Fv ' __PUBLIC__'", src)
+        self.assertIn("awk -v blob='__BLOB__' -v cmt='__KEY_COMMENT__'", src)
+        self.assertIn('$(NF-2)=="ssh-rsa" && $(NF-1)==blob && $NF==cmt', src)
 
     def test_uninstall_snapshot_preservation_markers(self):
         src = (ROOT / "Install-OpalService.ps1").read_text(encoding="utf8")
         self.assertIn("PREINSTALL_SNAPSHOT_REMOVED", src)
         self.assertIn("UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED", src)
+        self.assertIn("UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED", src)
         self.assertIn("_restore_warn=0", src)
         self.assertIn("_leftover=0", src)
+
+    def test_docs_ssh_setup_ps51_portable_and_automated_pin(self):
+        for doc_name in ("README.md", "INSTALL-OPAL-UTR.md"):
+            with self.subTest(doc=doc_name):
+                text = (ROOT / doc_name).read_text(encoding="utf8")
+                self.assertNotIn('-N ""', text)
+                self.assertIn('-cne $expectedPin', text)
+                self.assertIn("known_hosts", text)
+                self.assertIn("icacls", text)
+
+    def test_opal_access_rejects_leading_hyphen_key_comment(self):
+        pwsh = self._pwsh()
+        script = str(ROOT / "Opal-Access.ps1")
+        loader = self._load_ps_function("Opal-Access.ps1", "Get-ValidatedPublicKey")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            for bad_cmt in ("-e", "-opal-unifi-admin", "--foo", ".bad", "_bad"):
+                with self.subTest(key_comment=bad_cmt):
+                    cfg_path = td_p / "cfg.json"
+                    cfg_path.write_text(json.dumps({
+                        "host_key_pin": "SHA256:dummyhostpin",
+                        "client_key_pin": "SHA256:dummyclientpin",
+                        "lan_source_ip": "192.168.8.100",
+                        "opal_lan_ip": "192.168.8.1",
+                        "ssh_dir": td,
+                        "key_comment": bad_cmt,
+                        "backup_path": str(td_p / "backup.tar.gz"),
+                        "backup_sha256": "A" * 64,
+                        "controller_ip": "10.0.0.1",
+                        "wlan_id": "",
+                    }), encoding="utf8")
+                    proc = subprocess.run(
+                        [pwsh, "-NoProfile", "-NonInteractive", "-File", script, "-Mode", "Check", "-ConfigPath", str(cfg_path)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("key_comment", proc.stdout + proc.stderr)
+
+                    pub = td_p / "bad.pub"
+                    pub.write_text(f"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDummyBlob== {bad_cmt}\n", encoding="utf8")
+                    esc_pub = str(pub).replace("'", "''")
+                    esc_cmt = bad_cmt.replace("'", "''")
+                    ps = loader + f"Get-ValidatedPublicKey '{esc_pub}' '{esc_cmt}'"
+                    proc2 = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, text=True)
+                    self.assertNotEqual(proc2.returncode, 0)
+
+    def _msys_path(self, path):
+        s = Path(path).as_posix()
+        if len(s) >= 2 and s[1] == ":":
+            return "/" + s[0].lower() + s[2:]
+        return s
+
+    def test_opal_access_exact_awk_matching_offline(self):
+        bash = self._bash()
+        if not bash:
+            self.skipTest("bash not available")
+        src = (ROOT / "Opal-Access.ps1").read_text(encoding="utf8")
+        blocks = re.findall(r"@'\r?\n(.*?)\r?\n'@", src, re.S)
+        install_blk = next(b for b in blocks if "echo INSTALLED" in b)
+        remove_blk = next(b for b in blocks if "echo REMOVED" in b)
+        inspect_blk = next(b for b in blocks if "KEY_COUNT=" in b)
+        inspect_line = next(l for l in inspect_blk.splitlines() if "KEY_COUNT=" in l)
+
+        target_blob = "AAAAB3TargetBlob=="
+        target_cmt = "opal-unifi-admin"
+        target_pub = f"ssh-rsa {target_blob} {target_cmt}"
+
+        with tempfile.TemporaryDirectory() as td:
+            dropbear_dir = Path(td) / "etc" / "dropbear"
+            dropbear_dir.mkdir(parents=True)
+            auth_file = dropbear_dir / "authorized_keys"
+            root_posix = Path(td).as_posix()
+
+            # 1. Remove must remove ONLY the exact target line (blob + comment, uncommented).
+            initial_lines = [
+                f"# ssh-rsa {target_blob} {target_cmt}",
+                "ssh-rsa AAAAB3Other1== opal-unifi-admin-2",
+                "ssh-rsa AAAAB3Other2== my-opal-unifi-admin",
+                f"ssh-rsa AAAAB3DifferentBlob== {target_cmt}",
+                f'no-port-forwarding,command="true" {target_pub}',
+            ]
+            auth_file.write_text("\n".join(initial_lines) + "\n", encoding="utf8")
+
+            rm_script = (
+                "set -eu\n"
+                + remove_blk
+                .replace("/etc/dropbear/authorized_keys", f"{root_posix}/etc/dropbear/authorized_keys")
+                .replace("__BLOB__", target_blob)
+                .replace("__KEY_COMMENT__", target_cmt)
+            )
+            proc = subprocess.run([bash, "-s"], input=rm_script, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("REMOVED", proc.stdout)
+            remaining = auth_file.read_text(encoding="utf8").splitlines()
+            self.assertEqual(remaining, initial_lines[:-1])
+
+            # Second Remove must fail with exit 25 (0 exact matches remaining).
+            proc2 = subprocess.run([bash, "-s"], input=rm_script, capture_output=True, text=True)
+            self.assertEqual(proc2.returncode, 25, proc2.stdout + proc2.stderr)
+
+            # 2. Inspect KEY_COUNT counts only uncommented ssh-rsa entries with exact comment.
+            insp_script = (
+                "set -eu\n"
+                + inspect_line
+                .replace("/etc/dropbear/authorized_keys", f"{root_posix}/etc/dropbear/authorized_keys")
+                .replace("__KEY_COMMENT__", target_cmt)
+                + "\n"
+            )
+            proc_insp = subprocess.run([bash, "-s"], input=insp_script, capture_output=True, text=True)
+            self.assertEqual(proc_insp.returncode, 0, proc_insp.stdout + proc_insp.stderr)
+            self.assertEqual(proc_insp.stdout.strip(), "KEY_COUNT=1")
+
+            # 3. Install ignores commented lines and near-match comments, installs cleanly.
+            auth_file.write_text(
+                "\n".join([
+                    f"# ssh-rsa {target_blob} {target_cmt}",
+                    "ssh-rsa AAAAB3Other1== opal-unifi-admin-2",
+                    "ssh-rsa AAAAB3Other2== my-opal-unifi-admin",
+                ]) + "\n",
+                encoding="utf8",
+            )
+            inst_script = (
+                "set -eu\n"
+                "opkg() { echo 'Version: 2019.78-2'; }\n"
+                + install_blk
+                .replace("/etc/dropbear", f"{root_posix}/etc/dropbear")
+                .replace("__LAN_SOURCE_IP__", "192.168.8.100")
+                .replace("__OPAL_LAN_IP__", "192.168.8.1")
+                .replace("__KEY_COMMENT__", target_cmt)
+                .replace("__PUBLIC__", target_pub)
+                .replace("__BLOB__", target_blob)
+            )
+            proc_inst = subprocess.run([bash, "-s"], input=inst_script, capture_output=True, text=True)
+            self.assertEqual(proc_inst.returncode, 0, proc_inst.stdout + proc_inst.stderr)
+            self.assertIn("INSTALLED", proc_inst.stdout)
+
+            # 4. Install detects duplicate when same blob or same comment is present uncommented.
+            proc_dup = subprocess.run([bash, "-s"], input=inst_script, capture_output=True, text=True)
+            self.assertEqual(proc_dup.returncode, 24, proc_dup.stdout + proc_dup.stderr)
+            self.assertIn("DUPLICATE", proc_dup.stdout)
+
+    def test_uninstall_three_way_outcomes_offline_simulation(self):
+        bash = self._bash()
+        if not bash:
+            self.skipTest("bash not available")
+        src = (ROOT / "Install-OpalService.ps1").read_text(encoding="utf8")
+        blocks = re.findall(r"@'\r?\n(.*?)\r?\n'@", src, re.S)
+        uninst_blk = next(b for b in blocks if "UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED" in b)
+
+        def run_sim(*, fail_uci_show=False, keep_leftover=False, mismatch_ports=False, fail_after_router=False):
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                root = self._msys_path(td_p)
+                for rel in ("etc/opal-unifi/preinstall-uci", "etc/init.d", "etc/hotplug.d/iface",
+                            "etc/config", "usr/lib/opal-unifi", "usr/lib/lua/luci/controller",
+                            "usr/lib/lua/luci/model/cbi", "usr/lib/lua/luci/view/opal_unifi",
+                            "tmp/luci-modulecache", "bin"):
+                    (td_p / rel).mkdir(parents=True, exist_ok=True)
+                (td_p / "etc/opal-unifi/preinstall-uci/vlan_lan_ports").write_text("1 2 5t\n", encoding="utf8", newline="\n")
+                (td_p / "etc/opal-unifi/preinstall-uci/default_radio0.uci").write_text(
+                    "wireless.default_radio0=wifi-iface\nwireless.default_radio0.ssid='Opal-2G'\nwireless.default_radio0.encryption='psk2'\n",
+                    encoding="utf8", newline="\n",
+                )
+                (td_p / "etc/opal-unifi/state.json").write_text("{}\n", encoding="utf8", newline="\n")
+                for svc in ("opal-unifi", "network", "dnsmasq", "firewall"):
+                    p = td_p / "etc/init.d" / svc
+                    p.write_text("#!/bin/sh\nexit 0\n", encoding="utf8", newline="\n")
+                    os.chmod(p, 0o755)
+
+                uci_db = td_p / "uci_db.txt"
+                uci_db.write_text(
+                    "\n".join([
+                        "network.vlan_lan.ports='1 5t'",
+                        "network.unifi_v2=interface",
+                        "wireless.default_radio0.ssid='UniFi-Home'",
+                        "wireless.default_radio0.encryption='psk2'",
+                        "wireless.default_radio0.isolate='1'",
+                    ]) + "\n",
+                    encoding="utf8", newline="\n",
+                )
+
+                uci_stub = td_p / "bin/uci"
+                uci_stub.write_text(
+                    "#!/bin/sh\n"
+                    f"DB='{root}/uci_db.txt'\n"
+                    'if [ "$1" = "-q" ]; then shift; fi\n'
+                    'cmd=$1; shift\n'
+                    'case "$cmd" in\n'
+                    '  show)\n'
+                    f'    if [ "{1 if fail_uci_show else 0}" = "1" ] && [ "$1" = "network" ]; then exit 1; fi\n'
+                    '    grep "^$1\\." "$DB" 2>/dev/null || true\n'
+                    '    exit 0\n'
+                    '    ;;\n'
+                    '  get)\n'
+                    f'    if [ "{1 if mismatch_ports else 0}" = "1" ] && [ "$1" = "network.vlan_lan.ports" ]; then echo "1 5t"; exit 0; fi\n'
+                    '    line=$(grep "^$1=" "$DB" 2>/dev/null | tail -n 1 || true)\n'
+                    '    [ -n "$line" ] || exit 1\n'
+                    '    val=${line#*=}\n'
+                    '    printf "%s\\n" "$val" | sed "s/^\'//; s/\'$//"\n'
+                    '    exit 0\n'
+                    '    ;;\n'
+                    '  set)\n'
+                    '    k=${1%%=*}; v=${1#*=}\n'
+                    '    grep -v "^$k=" "$DB" > "$DB.tmp" 2>/dev/null || true\n'
+                    '    printf "%s=\'%s\'\\n" "$k" "$v" >> "$DB.tmp"\n'
+                    '    mv "$DB.tmp" "$DB"\n'
+                    '    exit 0\n'
+                    '    ;;\n'
+                    '  delete)\n'
+                    f'    if [ "{1 if keep_leftover else 0}" = "1" ] && [ "$1" = "network.unifi_v2" ]; then exit 0; fi\n'
+                    '    grep -v "^$1=" "$DB" > "$DB.tmp" 2>/dev/null || true\n'
+                    '    mv "$DB.tmp" "$DB"\n'
+                    '    exit 0\n'
+                    '    ;;\n'
+                    '  commit) exit 0 ;;\n'
+                    'esac\n',
+                    encoding="utf8", newline="\n",
+                )
+                for name, body in (
+                    ("pgrep", "#!/bin/sh\nexit 1\n"),
+                    ("wifi", "#!/bin/sh\nexit 0\n"),
+                    ("sleep", "#!/bin/sh\nexit 0\n"),
+                ):
+                    p = td_p / "bin" / name
+                    p.write_text(body, encoding="utf8", newline="\n")
+                    os.chmod(p, 0o755)
+                os.chmod(uci_stub, 0o755)
+
+                rewritten = (
+                    uninst_blk
+                    .replace("/etc/", f"{root}/etc/")
+                    .replace("/usr/", f"{root}/usr/")
+                    .replace("/tmp/", f"{root}/tmp/")
+                )
+                harness = (
+                    "set -eu\n"
+                    f'export PATH="{root}/bin:$PATH"\n'
+                    "_cr_calls=0\n"
+                    "check_router() {\n"
+                    "  _cr_calls=$((_cr_calls + 1))\n"
+                    f'  if [ "{1 if fail_after_router else 0}" = "1" ] && [ "$_cr_calls" -ge 2 ]; then return 1; fi\n'
+                    "  return 0\n"
+                    "}\n"
+                    + rewritten
+                )
+                proc = subprocess.run([bash, "-s"], input=harness, capture_output=True, text=True)
+                return (
+                    proc.returncode,
+                    proc.stdout,
+                    proc.stderr,
+                    (td_p / "etc/opal-unifi/preinstall-uci").exists(),
+                    (td_p / "etc/opal-unifi/state.json").exists(),
+                )
+
+        # 1. Clean complete uninstall -> exit 0, PREINSTALL_SNAPSHOT_REMOVED, UNINSTALLED_OK, snapshot removed.
+        rc, out, err, snap_exists, state_exists = run_sim()
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("AFTER_OK", out)
+        self.assertIn("PREINSTALL_SNAPSHOT_REMOVED", out)
+        self.assertIn("UNINSTALLED_OK", out)
+        self.assertNotIn("UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED", out)
+        self.assertFalse(snap_exists)
+        self.assertFalse(state_exists)
+
+        # 2. Partial uninstall on (a) uci show failure, (b) UCI leftover, (c) restored value mismatch.
+        for label, kw in (
+            ("uci_show_error", {"fail_uci_show": True}),
+            ("uci_leftover", {"keep_leftover": True}),
+            ("snapshot_mismatch", {"mismatch_ports": True}),
+        ):
+            with self.subTest(partial_case=label):
+                rc, out, err, snap_exists, state_exists = run_sim(**kw)
+                self.assertEqual(rc, 34, out + err)
+                self.assertIn("AFTER_OK", out)
+                self.assertIn("UNINSTALL_PARTIAL_SNAPSHOT_PRESERVED", out)
+                self.assertNotIn("UNINSTALLED_OK", out)
+                self.assertNotIn("PREINSTALL_SNAPSHOT_REMOVED", out)
+                self.assertTrue(snap_exists)
+                self.assertFalse(state_exists)
+
+        # 3. Hard failure (check_router after fails) -> exit 31, UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED.
+        rc, out, err, snap_exists, _ = run_sim(fail_after_router=True)
+        self.assertEqual(rc, 31, out + err)
+        self.assertIn("UNINSTALL_FAILED_MANUAL_RESTORE_REQUIRED", out)
+        self.assertNotIn("UNINSTALLED_OK", out)
+        self.assertTrue(snap_exists)
+
+    def test_install_and_status_check_table1001_blackhole(self):
+        bash = self._bash()
+        if not bash:
+            self.skipTest("bash not available")
+        src = (ROOT / "Install-OpalService.ps1").read_text(encoding="utf8")
+        self.assertIn("check_table1001_blackhole()", src)
+        self.assertGreaterEqual(src.count("check_table1001_blackhole"), 3)
+        self.assertIn("TABLE1001_BLACKHOLE_MISSING_WARN", src)
+        self.assertIn("Write-Warning", src)
+
+        m = re.search(r"(check_table1001_blackhole\(\)\s*\{.*?\n\})", src, re.S)
+        self.assertIsNotNone(m)
+        fn_def = m.group(1)
+
+        for label, ip_out, expected in (
+            ("present", "blackhole default proto static metric 254\n", "TABLE1001_BLACKHOLE_OK"),
+            ("missing", "10.99.0.0/24 dev wgclient1 scope link\n", "TABLE1001_BLACKHOLE_MISSING_WARN"),
+        ):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    ip_stub = Path(td) / "ip"
+                    ip_stub.write_text(f"#!/bin/sh\nprintf '%s' {json.dumps(ip_out)}\n", encoding="utf8", newline="\n")
+                    os.chmod(ip_stub, 0o755)
+                    script = f'set -eu\nexport PATH="{self._msys_path(td)}:$PATH"\n{fn_def}\ncheck_table1001_blackhole\n'
+                    proc = subprocess.run([bash, "-s"], input=script, capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertEqual(proc.stdout.strip(), expected)
+
+    def test_readme_and_qualification_test_count_matches_actual(self):
+        actual = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]).countTestCases()
+        expected_str = f"Ran {actual} tests ... OK"
+        for doc_name in ("README.md", "QUALIFICATION-OPAL-V2.md"):
+            with self.subTest(doc=doc_name):
+                text = (ROOT / doc_name).read_text(encoding="utf8")
+                self.assertIn(expected_str, text)
 
 
 if __name__ == "__main__":
